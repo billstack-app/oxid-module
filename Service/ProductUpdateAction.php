@@ -10,15 +10,14 @@ use Billstack\OxidModule\Core\ApiException;
 use Billstack\OxidModule\Core\Db;
 use Billstack\OxidModule\Core\Http;
 use Billstack\OxidModule\Core\Input;
-use OxidEsales\Eshop\Application\Model\Article;
 use OxidEsales\Eshop\Core\Field;
 
 /**
  * POST product_update: changes title, short text, long text and/or price of one existing
  * article in the base language and answers with the values as stored afterwards.
  *
- * The article is loaded without the frontend's parent inheritance (setSkipAssign), so saving
- * a variant never writes the parent's title, price or long text into the variant.
+ * The article is loaded without the frontend's parent inheritance (ArticleLoader::forWriting),
+ * so saving a variant never writes the parent's title, price or long text into the variant.
  */
 class ProductUpdateAction implements Action
 {
@@ -48,29 +47,34 @@ class ProductUpdateAction implements Action
         }
 
         $reader = new ProductReader();
-        if ($reader->storedValues($articleId) === null) {
-            throw ApiException::notFound('product_not_found');
+        $db = Db::connection();
+        $db->startTransaction();
+        try {
+            // The row lock keeps a parallel order from changing OXSTOCK between our read and our
+            // save: Article::save() writes back every column the model has loaded.
+            $locked = Db::row('SELECT OXID AS oxid FROM oxarticles WHERE OXID = ? AND OXSHOPID = ? FOR UPDATE', [$articleId, Db::shopId()]);
+            $article = $locked === null ? null : ArticleLoader::forWriting($articleId);
+            if ($article === null) {
+                throw ApiException::notFound('product_not_found');
+            }
+            if ($title !== null) {
+                $article->oxarticles__oxtitle = new Field($title, Field::T_RAW);
+            }
+            if ($shortDescription !== null) {
+                $article->oxarticles__oxshortdesc = new Field($shortDescription, Field::T_RAW);
+            }
+            if ($price !== null) {
+                $article->oxarticles__oxprice = new Field($price, Field::T_RAW);
+            }
+            // Article::save() always writes the long text; without an explicit value it would
+            // fetch it with frontend inheritance and copy the parent's text into a variant.
+            $article->setArticleLongDesc($longDescription !== null ? $longDescription : $reader->ownLongDescription($articleId));
+            $article->save();
+            $db->commitTransaction();
+        } catch (\Throwable $exception) {
+            $db->rollbackTransaction();
+            throw $exception;
         }
-
-        $article = oxNew(Article::class);
-        $article->disableLazyLoading();
-        $article->setSkipAssign(true);
-        if (!$article->loadInLang(Db::baseLanguage(), $articleId)) {
-            throw ApiException::notFound('product_not_found');
-        }
-        if ($title !== null) {
-            $article->oxarticles__oxtitle = new Field($title, Field::T_RAW);
-        }
-        if ($shortDescription !== null) {
-            $article->oxarticles__oxshortdesc = new Field($shortDescription, Field::T_RAW);
-        }
-        if ($price !== null) {
-            $article->oxarticles__oxprice = new Field($price, Field::T_RAW);
-        }
-        // Article::save() always writes the long text; without an explicit value it would
-        // fetch it with frontend inheritance and copy the parent's text into a variant.
-        $article->setArticleLongDesc($longDescription !== null ? $longDescription : $reader->ownLongDescription($articleId));
-        $article->save();
 
         $stored = $reader->storedValues($articleId);
         if ($stored === null) {

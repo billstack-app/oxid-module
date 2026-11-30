@@ -82,15 +82,44 @@ function bs_write_state($stateDir, $name, array $data)
     file_put_contents($stateDir . '/' . $name . '.json', json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
 }
 
-function bs_order_timestamp($orderId)
+/**
+ * Header totals, change time and the cancelled line's stored amounts.
+ */
+function bs_cancel_snapshot($orderId, $lineId)
 {
-    return (int) bs_db()->getOne('SELECT UNIX_TIMESTAMP(OXTIMESTAMP) FROM oxorder WHERE OXID = ?', [$orderId]);
+    $header = bs_db()->getRow(
+        'SELECT UNIX_TIMESTAMP(OXTIMESTAMP) AS header_timestamp, OXTOTALBRUTSUM AS brut_sum, OXTOTALNETSUM AS net_sum,'
+        . ' OXTOTALORDERSUM AS order_sum, OXARTVAT1 AS vat_rate_1, OXARTVATPRICE1 AS vat_amount_1, OXARTVAT2 AS vat_rate_2,'
+        . ' OXARTVATPRICE2 AS vat_amount_2, OXDELCOST AS delivery_cost, OXTRANSSTATUS AS trans_status FROM oxorder WHERE OXID = ?',
+        [$orderId]
+    );
+    $line = bs_db()->getRow(
+        'SELECT UNIX_TIMESTAMP(OXTIMESTAMP) AS line_timestamp, OXSTORNO AS storno, OXAMOUNT AS amount, OXBRUTPRICE AS line_gross,'
+        . ' OXNETPRICE AS line_net, OXVATPRICE AS line_vat FROM oxorderarticles WHERE OXID = ?',
+        [$lineId]
+    );
+
+    return ['header' => $header, 'cancelled_line' => $line];
+}
+
+function bs_cancel_measurements(array $before, array $after, $flow)
+{
+    return [
+        'flow' => $flow,
+        'header_timestamp_before' => (int) $before['header']['header_timestamp'],
+        'header_timestamp_after' => (int) $after['header']['header_timestamp'],
+        'header_timestamp_changed' => (int) $before['header']['header_timestamp'] !== (int) $after['header']['header_timestamp'],
+        'line_timestamp_changed' => (int) $before['cancelled_line']['line_timestamp'] !== (int) $after['cancelled_line']['line_timestamp'],
+        'before' => $before,
+        'after' => $after,
+    ];
 }
 
 function bs_save_article($id, array $values, $longDescription)
 {
+    // Lazy loading stays on: then BaseModel::__set registers every field set below for the
+    // INSERT/UPDATE, independent of OXID's field-name file cache.
     $article = oxNew(\OxidEsales\Eshop\Application\Model\Article::class);
-    $article->disableLazyLoading();
     $article->setSkipAssign(true);
     if (!$article->load($id)) {
         $article->setId($id);
@@ -430,8 +459,12 @@ function bs_run_scenario($name, $stateDir)
             ]);
             $orderId = $result['order_id'];
             $lineId = bs_line_id($orderId, BS_ART_07);
-            $before = bs_order_timestamp($orderId);
+            $snapshotBefore = bs_cancel_snapshot($orderId, $lineId);
             sleep(2);
+            // An admin session never holds this order's id as checkout challenge. Left in place,
+            // finalizeOrder() inside recalculateOrder() answers ORDER_STATE_ORDEREXISTS and the
+            // recalculation is rolled back (first contract run).
+            \OxidEsales\Eshop\Core\Registry::getSession()->deleteVariable('sess_challenge');
             // Same steps as Admin\OrderArticle::storno() in oxideshop_ce 6.3.3 / 6.14.4.
             $orderArticle = oxNew(\OxidEsales\Eshop\Application\Model\OrderArticle::class);
             $orderArticle->load($lineId);
@@ -443,11 +476,11 @@ function bs_run_scenario($name, $stateDir)
             $order = oxNew(\OxidEsales\Eshop\Application\Model\Order::class);
             $order->load($orderId);
             $order->recalculateOrder();
-            $after = bs_order_timestamp($orderId);
-            $measurements['header_timestamp_before'] = $before;
-            $measurements['header_timestamp_after'] = $after;
-            $measurements['header_timestamp_changed'] = $after !== $before;
-            $measurements['flow'] = 'admin: OrderArticle storno + Order::recalculateOrder()';
+            $snapshotAfter = bs_cancel_snapshot($orderId, $lineId);
+            if ((string) $snapshotAfter['header']['brut_sum'] === (string) $snapshotBefore['header']['brut_sum']) {
+                throw new RuntimeException('recalculateOrder() did not change OXTOTALBRUTSUM, the recalculation did not happen');
+            }
+            $measurements = bs_cancel_measurements($snapshotBefore, $snapshotAfter, 'admin: OrderArticle storno + Order::recalculateOrder()');
             break;
 
         case 'line_cancelled_model_only':
@@ -457,16 +490,13 @@ function bs_run_scenario($name, $stateDir)
             ]);
             $orderId = $result['order_id'];
             $lineId = bs_line_id($orderId, BS_ART_07);
-            $before = bs_order_timestamp($orderId);
+            $snapshotBefore = bs_cancel_snapshot($orderId, $lineId);
             sleep(2);
             $orderArticle = oxNew(\OxidEsales\Eshop\Application\Model\OrderArticle::class);
             $orderArticle->load($lineId);
             $orderArticle->cancelOrderArticle();
-            $after = bs_order_timestamp($orderId);
-            $measurements['header_timestamp_before'] = $before;
-            $measurements['header_timestamp_after'] = $after;
-            $measurements['header_timestamp_changed'] = $after !== $before;
-            $measurements['flow'] = 'model: OrderArticle::cancelOrderArticle() without recalculation';
+            $snapshotAfter = bs_cancel_snapshot($orderId, $lineId);
+            $measurements = bs_cancel_measurements($snapshotBefore, $snapshotAfter, 'model: OrderArticle::cancelOrderArticle() without recalculation');
             break;
 
         case 'order_cancelled':

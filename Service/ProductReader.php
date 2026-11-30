@@ -9,7 +9,6 @@ namespace Billstack\OxidModule\Service;
 use Billstack\OxidModule\Core\Cursor;
 use Billstack\OxidModule\Core\Db;
 use Billstack\OxidModule\Core\Format;
-use OxidEsales\Eshop\Application\Model\Article;
 
 /**
  * Reads articles and variants in the shop's base language.
@@ -111,14 +110,12 @@ class ProductReader
         $id = (string) $row['oxid'];
         $ownPrice = (float) $row['oxprice'];
 
-        $article = oxNew(Article::class);
-        $article->disableLazyLoading();
-        $loaded = $article->loadInLang(Db::baseLanguage(), $id);
+        $article = ArticleLoader::forReading($id);
 
         $effectivePrice = $ownPrice;
         $vatRate = $row['oxvat'];
         $images = [];
-        if ($loaded) {
+        if ($article !== null) {
             $effectivePrice = (float) $article->oxarticles__oxprice->value;
             $vatRate = $article->getArticleVat();
             for ($index = 1; $index <= self::MAX_PICTURES; $index++) {

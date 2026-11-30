@@ -128,6 +128,16 @@ foreach ($scenarios as $name => $scenario) {
     $moneyRows[$name] = bs_money_identity($order);
 }
 
+// The header rule OXID follows, and which lines OXTOTALBRUTSUM counts. Expected line sets come
+// from the cancel paths in oxideshop_ce (Admin\OrderArticle::storno recalculates the header,
+// OrderArticle::cancelOrderArticle and Order::cancelOrder do not).
+$expectedBasis = ['line_cancelled' => 'non_cancelled', 'line_cancelled_model_only' => 'all', 'order_cancelled' => 'all'];
+foreach ($moneyRows as $name => $row) {
+    bs_check($row['header_delta'] === 0, "order $name: order_sum = brut_sum + delivery + payment + wrapping + gift card - voucher - discount (delta {$row['header_delta']} cent)");
+    $expected = isset($expectedBasis[$name]) ? $expectedBasis[$name] : 'lines';
+    bs_check($row['basis'] === $expected, "order $name: brut_sum is the line_gross sum over the $expected lines (got {$row['basis']})");
+}
+
 $response = bs_request($bs, 'GET', 'order', ['id' => 'bsdoesnotexist']);
 bs_expect_error($response, 404, 'order_not_found', 'unknown order');
 bs_fixture($bs, 'order/not-found.json', $response);
@@ -641,8 +651,22 @@ function bs_money_identity(array $order)
         + bs_cents($order['wrapping']['cost']) + bs_cents($order['gift_card']['cost']);
     $discounts = bs_cents($order['totals']['voucher_discount']) + bs_cents($order['totals']['discount']);
     $total = bs_cents($order['totals']['order_sum']);
+    $brutSum = bs_cents($order['totals']['brut_sum']);
+
+    // Which lines the header's OXTOTALBRUTSUM was calculated from.
+    if ($activeLines === $allLines) {
+        $basis = $allLines === $brutSum ? 'lines' : 'none';
+    } elseif ($activeLines === $brutSum) {
+        $basis = 'non_cancelled';
+    } elseif ($allLines === $brutSum) {
+        $basis = 'all';
+    } else {
+        $basis = 'none';
+    }
 
     return [
+        'header_delta' => $brutSum + $costs - $discounts - $total,
+        'basis' => $basis,
         'trans_status' => $order['trans_status'],
         'cancelled' => $order['cancelled'],
         'is_net_mode' => $order['is_net_mode'],
@@ -721,28 +745,31 @@ function bs_write_findings(array $bs, PDO $pdo, array $setup, array $scenarios, 
     $out[] = '';
     $out[] = '## Money identity per scenario';
     $out[] = '';
-    $out[] = 'Check: sum(line_gross of non-cancelled lines) + delivery + payment + wrapping + gift card - voucher_discount - discount = order_sum.';
+    $out[] = 'Header rule: order_sum = brut_sum + delivery + payment + wrapping + gift card - voucher_discount - discount ("header delta").';
+    $out[] = 'brut_sum is the sum of line_gross over the lines the header was last calculated with ("header counts"):';
+    $out[] = '`lines` = no cancelled line, `non_cancelled` = cancelled lines left out, `all` = cancelled lines still included.';
     $out[] = '';
-    $out[] = '| scenario | trans_status | net mode | lines | costs | discounts | order_sum | delta (active lines) | delta (all lines) |';
-    $out[] = '|---|---|---|---|---|---|---|---|---|';
+    $out[] = '| scenario | trans_status | order cancelled | net mode | lines (non-cancelled) | lines (all) | brut_sum | costs | discounts | order_sum | header delta | header counts |';
+    $out[] = '|---|---|---|---|---|---|---|---|---|---|---|---|';
     foreach ($moneyRows as $name => $row) {
         $out[] = sprintf(
-            '| %s | %s | %s | %s | %s | %s | %s | %d | %d |',
+            '| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %d | %s |',
             $name,
             $row['trans_status'],
+            $row['cancelled'] ? 'yes' : 'no',
             $row['is_net_mode'] ? 'yes' : 'no',
             bs_eur($row['lines_active']),
+            bs_eur($row['lines_all']),
+            bs_eur($row['brut_sum']),
             bs_eur($row['costs']),
             bs_eur($row['discounts']),
             bs_eur($row['order_sum']),
-            $row['delta_active'],
-            $row['delta_all']
+            $row['header_delta'],
+            $row['basis']
         );
-        if ($row['delta_active'] !== 0 && !$row['cancelled']) {
-            $GLOBALS['bs_warnings'][] = "money identity off by {$row['delta_active']} cent(s) in scenario $name";
-        }
     }
     $out[] = '';
+    $out = array_merge($out, bs_cancel_findings($scenarios, $moneyRows));
     $out[] = '## Stored doubles with more than two decimals';
     $out[] = '';
     foreach ($scenarios as $name => $scenario) {
@@ -786,8 +813,8 @@ function bs_write_findings(array $bs, PDO $pdo, array $setup, array $scenarios, 
             $measure = $scenarios[$name]['measurements'];
             $out[] = '**Line cancel vs. header OXTIMESTAMP (' . $measure['flow'] . ').** Header OXTIMESTAMP '
                 . ($measure['header_timestamp_changed'] ? 'changed' : 'did NOT change')
-                . ' (' . $measure['header_timestamp_before'] . ' -> ' . $measure['header_timestamp_after'] . ').'
-                . (isset($moneyRows[$name]) ? ' Identity delta afterwards: active lines ' . $moneyRows[$name]['delta_active'] . ', all lines ' . $moneyRows[$name]['delta_all'] . ' cent(s).' : '');
+                . ' (' . $measure['header_timestamp_before'] . ' -> ' . $measure['header_timestamp_after'] . '), line OXTIMESTAMP '
+                . (!empty($measure['line_timestamp_changed']) ? 'changed' : 'did NOT change') . '.';
             $out[] = '';
         }
     }
@@ -826,6 +853,92 @@ function bs_write_findings(array $bs, PDO $pdo, array $setup, array $scenarios, 
         mkdir(dirname($bs['findings_file']), 0777, true);
     }
     file_put_contents($bs['findings_file'], implode("\n", $out) . "\n");
+}
+
+/**
+ * The cancelled-line section of the findings, built only from measured values.
+ */
+function bs_cancel_findings(array $scenarios, array $moneyRows)
+{
+    $out = [];
+    $out[] = '## Cancelled lines: rebuilding OXTOTALORDERSUM';
+    $out[] = '';
+    $out[] = '| case | flow | header brut_sum / order_sum before | after | header OXTIMESTAMP | cancelled line OXSTORNO before / after | line amount, gross, net, VAT before | after | header counts |';
+    $out[] = '|---|---|---|---|---|---|---|---|---|';
+    $keepsAmounts = true;
+    foreach (['line_cancelled', 'line_cancelled_model_only'] as $name) {
+        if (!isset($scenarios[$name]['measurements']['before'], $scenarios[$name]['measurements']['after'])) {
+            continue;
+        }
+        $measure = $scenarios[$name]['measurements'];
+        $before = $measure['before'];
+        $after = $measure['after'];
+        $lineBefore = bs_line_amounts($before['cancelled_line']);
+        $lineAfter = bs_line_amounts($after['cancelled_line']);
+        $keepsAmounts = $keepsAmounts && $lineBefore === $lineAfter;
+        $out[] = sprintf(
+            '| %s | %s | %s / %s | %s / %s | %s | %s / %s | %s | %s | %s |',
+            $name,
+            $measure['flow'],
+            bs_eur(bs_cents(bs_money_text($before['header']['brut_sum']))),
+            bs_eur(bs_cents(bs_money_text($before['header']['order_sum']))),
+            bs_eur(bs_cents(bs_money_text($after['header']['brut_sum']))),
+            bs_eur(bs_cents(bs_money_text($after['header']['order_sum']))),
+            $measure['header_timestamp_changed'] ? 'changed' : 'unchanged',
+            $before['cancelled_line']['storno'],
+            $after['cancelled_line']['storno'],
+            $lineBefore,
+            $lineAfter,
+            isset($moneyRows[$name]) ? $moneyRows[$name]['basis'] : 'n/a'
+        );
+    }
+    if (isset($moneyRows['order_cancelled'])) {
+        $row = $moneyRows['order_cancelled'];
+        $out[] = sprintf(
+            '| order_cancelled | Order::cancelOrder() | n/a | %s / %s | n/a | all lines 1 | n/a | kept (lines all %s) | %s |',
+            bs_eur($row['brut_sum']),
+            bs_eur($row['order_sum']),
+            bs_eur($row['lines_all']),
+            $row['basis']
+        );
+    }
+    $out[] = '';
+
+    $headerRuleHolds = true;
+    foreach ($moneyRows as $row) {
+        $headerRuleHolds = $headerRuleHolds && $row['header_delta'] === 0;
+    }
+    $basis = function ($name) use ($moneyRows) {
+        return isset($moneyRows[$name]) ? $moneyRows[$name]['basis'] : 'n/a';
+    };
+    $out[] = '**Rule for importers (from the rows above).**';
+    $out[] = '';
+    $out[] = '- order_sum = brut_sum + delivery + payment + wrapping + gift card - voucher_discount - discount: '
+        . ($headerRuleHolds ? 'held for every scenario.' : 'did NOT hold for every scenario, see the table above.');
+    $out[] = '- A cancelled line gets OXSTORNO = 1 and ' . ($keepsAmounts ? 'keeps its quantity and all its amounts (nothing is zeroed).' : 'does NOT keep all of its amounts, see the table.');
+    $out[] = '- Admin line cancel (storno + recalculateOrder): header counts `' . $basis('line_cancelled') . '`.';
+    $out[] = '- OrderArticle::cancelOrderArticle() alone: header counts `' . $basis('line_cancelled_model_only') . '`.';
+    $out[] = '- Whole order cancelled (Order::cancelOrder, header OXSTORNO = 1, every line OXSTORNO = 1): header counts `' . $basis('order_cancelled') . '`.';
+    $out[] = '- So the line set is not fixed. Rebuild order_sum from the lines with cancelled = false when their line_gross sum equals brut_sum,'
+        . ' otherwise from all lines (their sum then equals brut_sum); add delivery, payment, wrapping and gift card, subtract voucher_discount and discount.'
+        . ' If neither line sum equals brut_sum, the order was changed in a way this run did not cover.';
+    $out[] = '';
+
+    return $out;
+}
+
+/**
+ * @param mixed $value
+ */
+function bs_money_text($value)
+{
+    return number_format(round((float) $value, 2), 2, '.', '');
+}
+
+function bs_line_amounts(array $line)
+{
+    return rtrim(rtrim(number_format((float) $line['amount'], 4, '.', ''), '0'), '.')
+        . ' x, ' . bs_money_text($line['line_gross']) . ', ' . bs_money_text($line['line_net']) . ', ' . bs_money_text($line['line_vat']);
 }
 
 function bs_json($value)

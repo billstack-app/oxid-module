@@ -1,0 +1,211 @@
+name: Contract
+
+# Installs real OXID eShop CE shops, activates the module, seeds orders through OXID's own
+# checkout and runs tests/ci/contract-test.php against the module over HTTP. The unmodified
+# response bodies are uploaded as fixtures-<version>, the measured answers as findings-<version>.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-php71:
+    name: PHP 7.1 syntax
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the module
+        uses: actions/checkout@v4
+
+      - name: Set up PHP 7.1
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '7.1'
+          coverage: none
+          tools: none
+
+      - name: php -l on every PHP file
+        run: find . -name '*.php' -not -path './vendor/*' -print0 | xargs -0 -n1 php -l
+
+  contract:
+    name: OXID ${{ matrix.oxid }} on PHP ${{ matrix.php }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # OXID 6.1 needs Composer 1 (its plugins require composer-plugin-api ^1). Packagist
+          # stopped serving Composer 1 metadata on 2025-09-01, so 6.1.3 installs from a lock
+          # file committed in tests/ci/shop-6.1.3 (Composer 1 installs from a lock without metadata).
+          - oxid: '6.1.3'
+            php: '7.3'
+            composer: 'v1'
+          # The OXID 6.5 installation guide names Composer 2.2.
+          - oxid: '6.5'
+            php: '8.1'
+            composer: '2.2'
+    services:
+      mysql:
+        image: mysql:5.7
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+    env:
+      SHOP_DIR: ${{ github.workspace }}/shop
+      MODULE_DIR: ${{ github.workspace }}/module
+      BUILD_DIR: ${{ github.workspace }}/build
+      DB_HOST: 127.0.0.1
+      DB_PORT: '3306'
+      DB_NAME: oxid
+      DB_USER: root
+      DB_PASS: root
+      SHOP_URL: http://127.0.0.1:8080
+      OXID_VERSION: ${{ matrix.oxid }}
+    steps:
+      - name: Check out the module
+        uses: actions/checkout@v4
+        with:
+          path: module
+
+      - name: Set up PHP ${{ matrix.php }} with Composer ${{ matrix.composer }}
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: pdo_mysql, mbstring, gd, bcmath, curl, intl, soap, zip, xml
+          ini-values: memory_limit=1G, date.timezone=Europe/Berlin
+          tools: composer:${{ matrix.composer }}
+          coverage: none
+
+      - name: Composer token for dist downloads from api.github.com
+        run: composer config -g github-oauth.github.com "${{ secrets.GITHUB_TOKEN }}"
+
+      - name: Create the database (utf8, empty sql_mode as OXID's own connection sets it)
+        run: |
+          mysql -h"$DB_HOST" -P"$DB_PORT" -u"$DB_USER" -p"$DB_PASS" \
+            -e "SET GLOBAL sql_mode=''; CREATE DATABASE $DB_NAME CHARACTER SET utf8 COLLATE utf8_general_ci;"
+
+      - name: Install OXID eShop CE 6.1.3 (Composer 1, committed lock file)
+        if: matrix.oxid == '6.1.3'
+        run: |
+          mkdir -p "$SHOP_DIR"
+          cp "$MODULE_DIR/tests/ci/shop-6.1.3/composer.json" "$MODULE_DIR/tests/ci/shop-6.1.3/composer.lock" "$SHOP_DIR/"
+          cd "$SHOP_DIR"
+          composer install --no-dev --no-interaction --no-progress
+          # Copy as a merchant without Composer would; the root composer.json maps the namespace.
+          mkdir -p source/modules/billstack/connector
+          rsync -a --exclude .git --exclude .github --exclude tests --exclude build "$MODULE_DIR/" source/modules/billstack/connector/
+
+      - name: Install OXID eShop CE 6.5 (documented create-project, module through Composer)
+        if: matrix.oxid == '6.5'
+        run: |
+          composer create-project --no-dev --no-interaction --no-progress oxid-esales/oxideshop-project "$SHOP_DIR" dev-b-6.5-ce
+          cd "$SHOP_DIR"
+          composer config repositories.billstack '{"type": "path", "url": "../module", "options": {"symlink": false}}'
+          composer require --update-no-dev --no-interaction --no-progress "billstack/oxid-module:*@dev"
+          test -f source/modules/billstack/connector/metadata.php
+
+      - name: Install the shop database with demo data
+        run: bash "$MODULE_DIR/tests/ci/setup-shop-db.sh"
+
+      - name: Activate the module
+        run: |
+          mkdir -p "$BUILD_DIR/state"
+          cd "$SHOP_DIR"
+          if [ "$OXID_VERSION" = "6.1.3" ]; then
+            php -d display_errors=stderr "$MODULE_DIR/tests/ci/activate-6.1.php" "$SHOP_DIR"
+            echo "OXID 6.1: no console exists; activated with ModuleList::getModulesFromDir() and ModuleInstaller::activate(), the calls behind the admin's Activate button. No further step was needed." > "$BUILD_DIR/state/activation.txt"
+          else
+            note=""
+            if ! grep -q "billstack_connector" var/configuration/shops/1.yaml 2>/dev/null; then
+              vendor/bin/oe-console oe:module:install-configuration source/modules/billstack/connector
+              note=" The module configuration was missing after composer require, oe:module:install-configuration was run."
+            fi
+            vendor/bin/oe-console oe:module:activate billstack_connector
+            echo "OXID 6.5: composer require copied the files and installed the configuration; activated with vendor/bin/oe-console oe:module:activate billstack_connector.$note" > "$BUILD_DIR/state/activation.txt"
+          fi
+          cat "$BUILD_DIR/state/activation.txt"
+
+      - name: Seed orders through OXID's checkout (one process per scenario)
+        run: |
+          mkdir -p "$BUILD_DIR/mail/cli"
+          chmod +x "$MODULE_DIR/tests/ci/sendmail-stub.sh"
+          seed() {
+            php -d display_errors=stderr -d sendmail_path="$MODULE_DIR/tests/ci/sendmail-stub.sh $BUILD_DIR/mail/cli" \
+              "$MODULE_DIR/tests/ci/seed.php" "$SHOP_DIR" "$BUILD_DIR/state" "$@"
+          }
+          seed setup
+          for scenario in plain_gross net_mode three_vat_rates voucher discount shipping_payment_cost gift_wrapping \
+            line_cancelled line_cancelled_model_only order_cancelled variant prepayment_unpaid payment_aborted delivery_address; do
+            seed scenario "$scenario"
+          done
+          echo "order mails written by the checkout: $(ls -1 "$BUILD_DIR/mail/cli" | wc -l)"
+
+      - name: Start PHP's built-in web server on source/
+        run: |
+          mkdir -p "$BUILD_DIR/mail/web"
+          nohup php -S 127.0.0.1:8080 -t "$SHOP_DIR/source" \
+            -d sendmail_path="$MODULE_DIR/tests/ci/sendmail-stub.sh $BUILD_DIR/mail/web" \
+            -d display_errors=0 -d log_errors=1 -d error_log="$BUILD_DIR/php-server-errors.log" \
+            > "$BUILD_DIR/php-server.log" 2>&1 &
+          for attempt in $(seq 1 30); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8080/index.php?cl=billstack_api&fnc=ping&skipSession=1' || true)"
+            if [ "$code" = "401" ]; then echo "module answers 401 without key"; exit 0; fi
+            sleep 1
+          done
+          echo "module endpoint not ready (last status $code)"
+          cat "$BUILD_DIR/php-server.log" || true
+          exit 1
+
+      - name: Contract test
+        env:
+          BS_BASE_URL: http://127.0.0.1:8080
+          BS_STATE_DIR: ${{ github.workspace }}/build/state
+          BS_FIXTURES_DIR: ${{ github.workspace }}/build/fixtures/${{ matrix.oxid }}
+          BS_FINDINGS_FILE: ${{ github.workspace }}/build/findings-${{ matrix.oxid }}.md
+          BS_MAIL_DIR: ${{ github.workspace }}/build/mail/web
+          BS_OXID_VERSION: ${{ matrix.oxid }}
+          BS_MODULE_DIR: ${{ github.workspace }}/module
+        run: |
+          BS_API_KEY="$(php -d display_errors=stderr "$MODULE_DIR/tests/ci/seed.php" "$SHOP_DIR" "$BUILD_DIR/state" api-key)"
+          export BS_API_KEY
+          # Rows changed in the current second are held back by the cursor; let the seed age.
+          sleep 2
+          php -d display_errors=stderr "$MODULE_DIR/tests/ci/contract-test.php"
+
+      - name: Findings to the job summary
+        if: always()
+        run: |
+          if [ -f "$BUILD_DIR/findings-$OXID_VERSION.md" ]; then
+            cat "$BUILD_DIR/findings-$OXID_VERSION.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload fixtures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fixtures-${{ matrix.oxid }}
+          path: build/fixtures/${{ matrix.oxid }}
+          if-no-files-found: warn
+
+      - name: Upload findings and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: findings-${{ matrix.oxid }}
+          path: |
+            build/findings-${{ matrix.oxid }}.md
+            build/state
+            build/mail
+            build/php-server.log
+            build/php-server-errors.log
+            shop/source/log
+          if-no-files-found: warn

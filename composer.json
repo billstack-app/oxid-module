@@ -1,0 +1,30 @@
+{
+    "name": "billstack/oxid-module",
+    "description": "Billstack connector for OXID eShop 6.1 to 6.5: a key-protected JSON endpoint for orders, shipping confirmations, stock and articles.",
+    "type": "oxideshop-module",
+    "license": "GPL-3.0-only",
+    "keywords": [
+        "oxid",
+        "modules",
+        "eShop",
+        "billstack"
+    ],
+    "require": {
+        "php": ">=7.1"
+    },
+    "autoload": {
+        "psr-4": {
+            "Billstack\\OxidModule\\": "../../../source/modules/billstack/connector"
+        }
+    },
+    "extra": {
+        "oxideshop": {
+            "target-directory": "billstack/connector",
+            "blacklist-filter": [
+                "tests/**/*",
+                ".github/**/*",
+                "build/**/*"
+            ]
+        }
+    }
+}

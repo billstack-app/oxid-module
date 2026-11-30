@@ -1,0 +1,34 @@
+{
+    "name": "billstack/oxid-ci-shop",
+    "description": "CI-only project: OXID eShop CE 6.1.3 core (compilation metapackage without third-party payment modules) for the contract run of billstack/oxid-module.",
+    "type": "project",
+    "license": "GPL-3.0-only",
+    "minimum-stability": "stable",
+    "require": {
+        "oxid-esales/oxideshop-metapackage-ce": "v6.1.3"
+    },
+    "replace": {
+        "amzn/amazon-pay-sdk-php": "*",
+        "bestit/amazonpay4oxid": "*",
+        "ddoe/wysiwyg-editor-module": "*",
+        "oxid-esales/gdpr-optin-module": "*",
+        "oxid-esales/paymorrow-module": "*",
+        "oxid-esales/paypal-module": "*",
+        "oxid-esales/wave-theme": "*",
+        "payone-gmbh/oxid-6": "*",
+        "topconcepts/oxid-klarna-6": "*"
+    },
+    "autoload": {
+        "psr-4": {
+            "Billstack\\OxidModule\\": "source/modules/billstack/connector/"
+        }
+    },
+    "config": {
+        "preferred-install": {
+            "*": "dist"
+        },
+        "platform": {
+            "php": "7.3.33"
+        }
+    }
+}

@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Check out the module
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up PHP 7.1
         uses: shivammathur/setup-php@v2
@@ -72,7 +72,7 @@ jobs:
       OXID_VERSION: ${{ matrix.oxid }}
     steps:
       - name: Check out the module
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: module
 
@@ -190,7 +190,7 @@ jobs:
 
       - name: Upload fixtures
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fixtures-${{ matrix.oxid }}
           path: build/fixtures/${{ matrix.oxid }}
@@ -198,7 +198,7 @@ jobs:
 
       - name: Upload findings and logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: findings-${{ matrix.oxid }}
           path: |

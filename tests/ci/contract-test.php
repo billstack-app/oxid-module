@@ -401,6 +401,7 @@ $update = [
     'long_description' => '<p>Langtext mit Umlauten äöü &amp; Sonderzeichen</p>',
     'price' => '12.34',
 ];
+$rowsBefore = bs_article_rows($pdo, [$art19, $parent, $variantS, $variantM]);
 $response = bs_request($bs, 'POST', 'product_update', [], $update);
 bs_fixture($bs, 'product_update/simple.json', $response);
 $stored = is_array($response['json']) && isset($response['json']['product']) ? $response['json']['product'] : null;
@@ -411,14 +412,33 @@ bs_check(
     'product_update reads back exactly what was sent'
 );
 bs_check(bs_db_value($pdo, 'SELECT OXTITLE FROM oxarticles WHERE OXID = ?', [$art19]) === $update['title'], 'product_update stored the title in OXTITLE');
+bs_check_written_columns($pdo, $rowsBefore, $art19, ['OXTITLE', 'OXSHORTDESC', 'OXPRICE'], 'simple article (title, short, long, price)');
 
-$variantTitleBefore = bs_db_value($pdo, 'SELECT OXTITLE FROM oxarticles WHERE OXID = ?', [$variantS]);
+$rowsBefore = bs_article_rows($pdo, [$parent, $variantS, $variantM]);
+$variantTitleBefore = $rowsBefore[$variantS]['OXTITLE'];
+$variantLongBefore = bs_db_value($pdo, 'SELECT OXLONGDESC FROM oxartextends WHERE OXID = ?', [$variantS]);
 $response = bs_request($bs, 'POST', 'product_update', [], ['id' => $variantS, 'price' => '9.99']);
 bs_fixture($bs, 'product_update/variant-price.json', $response);
 bs_check($response['status'] === 200 && $response['json']['product']['price'] === '9.99', 'product_update sets a variant price');
 bs_check(bs_db_value($pdo, 'SELECT OXTITLE FROM oxarticles WHERE OXID = ?', [$variantS]) === $variantTitleBefore, 'variant update did not copy the parent title');
 $variantLong = bs_db_value($pdo, 'SELECT OXLONGDESC FROM oxartextends WHERE OXID = ?', [$variantS]);
-bs_check($variantLong === null || $variantLong === '', 'variant update did not copy the parent long description');
+bs_check($variantLong === $variantLongBefore && ($variantLong === null || $variantLong === ''), 'variant update did not copy the parent long description');
+bs_check_written_columns($pdo, $rowsBefore, $variantS, ['OXPRICE'], 'variant (price)');
+bs_check_written_columns($pdo, $rowsBefore, $variantM, [], 'sibling variant during the variant price update');
+
+$rowsBefore = bs_article_rows($pdo, [$parent, $variantS, $variantM]);
+$parentLongBefore = bs_db_value($pdo, 'SELECT OXLONGDESC FROM oxartextends WHERE OXID = ?', [$parent]);
+$response = bs_request($bs, 'POST', 'product_update', [], ['id' => $parent, 'short_description' => 'Parent short text, set by Billstack']);
+bs_fixture($bs, 'product_update/parent-short-description.json', $response);
+bs_check(
+    $response['status'] === 200 && $response['json']['product']['short_description'] === 'Parent short text, set by Billstack'
+    && $response['json']['product']['title'] === $rowsBefore[$parent]['OXTITLE'],
+    'product_update on a variant parent reads back the short text and keeps the title'
+);
+bs_check(bs_db_value($pdo, 'SELECT OXLONGDESC FROM oxartextends WHERE OXID = ?', [$parent]) === $parentLongBefore, 'parent update kept its long description');
+bs_check_written_columns($pdo, $rowsBefore, $parent, ['OXSHORTDESC'], 'variant parent (short text)');
+bs_check_written_columns($pdo, $rowsBefore, $variantS, [], 'variant S during the parent update');
+bs_check_written_columns($pdo, $rowsBefore, $variantM, [], 'variant M during the parent update');
 
 $response = bs_request($bs, 'POST', 'product_update', [], ['id' => $art19, 'price' => '1.234']);
 bs_expect_error($response, 422, 'invalid_price', 'product_update with three decimals');
@@ -574,6 +594,53 @@ function bs_db_value(PDO $pdo, $sql, array $params)
     $value = $statement->fetchColumn();
 
     return $value === false ? null : (string) $value;
+}
+
+/**
+ * Complete oxarticles rows by OXID.
+ */
+function bs_article_rows(PDO $pdo, array $ids)
+{
+    $statement = $pdo->prepare('SELECT * FROM oxarticles WHERE OXID IN (' . implode(', ', array_fill(0, count($ids), '?')) . ')');
+    $statement->execute(array_values($ids));
+    $rows = [];
+    foreach ($statement->fetchAll() as $row) {
+        $rows[$row['OXID']] = $row;
+    }
+
+    return $rows;
+}
+
+/**
+ * product_update may change only the sent columns, OXTIMESTAMP, and the columns OXID itself
+ * maintains on Article::save()/onChange(): the variant aggregates (_setVarMinMaxPrice,
+ * _onChangeUpdateStock, _onChangeUpdateVarCount) and the four parent-dependent flags
+ * (_assignParentDependFields, _updateParentDependFields).
+ */
+function bs_check_written_columns(PDO $pdo, array $rowsBefore, $articleId, array $sentColumns, $label)
+{
+    $maintained = [
+        'OXTIMESTAMP', 'OXVARMINPRICE', 'OXVARMAXPRICE', 'OXVARSTOCK', 'OXVARCOUNT',
+        'OXNONMATERIAL', 'OXFREESHIPPING', 'OXISDOWNLOADABLE', 'OXSHOWCUSTOMAGREEMENT',
+    ];
+    $after = bs_article_rows($pdo, [$articleId]);
+    if (!isset($rowsBefore[$articleId], $after[$articleId])) {
+        bs_check(false, "product_update $label: row $articleId found before and after");
+
+        return;
+    }
+    $changed = [];
+    foreach ($after[$articleId] as $column => $value) {
+        if (!array_key_exists($column, $rowsBefore[$articleId]) || $rowsBefore[$articleId][$column] !== $value) {
+            $changed[] = $column;
+        }
+    }
+    $unexpected = array_values(array_diff($changed, $sentColumns, $maintained));
+    $notWritten = array_values(array_diff($sentColumns, $changed));
+    bs_check($unexpected === [], "product_update $label: no column besides the sent ones changed" . ($unexpected ? ' (also changed: ' . implode(', ', $unexpected) . ')' : ''));
+    bs_check($notWritten === [], "product_update $label: every sent column changed" . ($notWritten ? ' (unchanged: ' . implode(', ', $notWritten) . ')' : ''));
+    $GLOBALS['bs_findings'][] = "**product_update, $label.** Changed oxarticles columns of $articleId: "
+        . ($changed === [] ? 'none' : '`' . implode('`, `', $changed) . '`') . '.';
 }
 
 function bs_mail_count(array $bs)

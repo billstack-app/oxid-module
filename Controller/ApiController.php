@@ -12,6 +12,7 @@ use Billstack\OxidModule\Core\Settings;
 use Billstack\OxidModule\Service\OrderAction;
 use Billstack\OxidModule\Service\OrdersAction;
 use Billstack\OxidModule\Service\PingAction;
+use Billstack\OxidModule\Service\ProductAction;
 use Billstack\OxidModule\Service\ProductsAction;
 use Billstack\OxidModule\Service\ProductUpdateAction;
 use Billstack\OxidModule\Service\ShipAction;
@@ -37,6 +38,7 @@ class ApiController extends \OxidEsales\Eshop\Application\Controller\FrontendCon
         'ship' => ['POST', ShipAction::class],
         'stock' => ['POST', StockAction::class],
         'products' => ['GET', ProductsAction::class],
+        'product' => ['GET', ProductAction::class],
         'product_update' => ['POST', ProductUpdateAction::class],
     ];
 

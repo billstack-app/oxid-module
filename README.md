@@ -5,7 +5,7 @@ Dieses Modul verbindet einen OXID eShop 6 mit Billstack. Es stellt im Shop eine 
 - neue und geänderte Bestellungen abholt,
 - den Versand mit Sendungsnummer zurückmeldet (auf Wunsch mit der Versandmail des Shops, je Bestellung genau einmal),
 - Bestände von Artikeln und Varianten setzt,
-- Artikel und Varianten liest (Texte, Preis, Steuersatz, Bestand, EAN, Bilder),
+- Artikel und Varianten liest, alle seitenweise oder einen einzelnen mit seinen Varianten (Texte, Preis, Steuersatz, Bestand, EAN, Bilder),
 - Titel, Kurztext, Langtext und Preis bestehender Artikel ändert.
 
 Neue Artikel legen Sie weiter im OXID-Admin an. Das Modul ruft selbst keine fremden Adressen auf und sendet keine Nutzungsdaten. Es antwortet nur auf Anfragen, die den Schlüssel aus den Moduleinstellungen mitschicken.
@@ -278,6 +278,17 @@ Parameters: `cursor`, `since`, `limit`. Answer: `{"products": [<product>...], "n
 | `variant_name`, `variant_selection` | `OXVARNAME` (parent), `OXVARSELECT` (variant) |
 | `images` | absolute URLs of the master pictures 1 to 12 that exist |
 | `updated_at` | change time used for paging |
+
+### `product` (GET)
+
+Parameter: `id` (OXID of an article or variant). Answer: `{"product": <product>, "variants": [<product>...]}`.
+
+- `product` has exactly the keys and values of the item `products` returns for the same id (same reader, same inheritance rules).
+- `variants`: for a variant parent all its variants, in the order `products` returns them; for every other article, including a variant, an empty list. A variant comes back with its `parent_id`.
+- Like `products`, `product` returns active and inactive articles; check `active`.
+- Unlike `products`, an article changed during the current second is returned as well (no paging, nothing is held back).
+
+Errors: 422 `invalid_id` (missing or malformed `id`), 404 `product_not_found`, 405 on any method other than GET.
 
 ### `product_update` (POST)
 

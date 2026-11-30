@@ -29,19 +29,26 @@ class ProductReader
     ];
 
     /**
-     * Articles changed after the cursor. A change of the long description (oxartextends)
-     * counts as a change of the article.
+     * Change time of an article: a change of the long description (oxartextends) counts.
+     */
+    const CHANGED = 'GREATEST(UNIX_TIMESTAMP(a.OXTIMESTAMP), COALESCE(UNIX_TIMESTAMP(e.OXTIMESTAMP), 0))';
+
+    /**
+     * Order of `products` pages; `product` lists variants in the same order.
+     */
+    const ORDER = ' ORDER BY bs_changed ASC, BINARY a.OXID ASC';
+
+    /**
+     * Articles changed after the cursor, active and inactive.
      */
     public function changedSince(Cursor $cursor, int $limit, bool $cursorGiven): array
     {
-        $changed = 'GREATEST(UNIX_TIMESTAMP(a.OXTIMESTAMP), COALESCE(UNIX_TIMESTAMP(e.OXTIMESTAMP), 0))';
-        $sql = 'SELECT ' . Db::select('a', self::COLUMNS) . ', e.OXLONGDESC AS oxlongdesc, ' . $changed . ' AS bs_changed'
-            . ' FROM ' . Db::view('oxarticles') . ' a'
-            . ' LEFT JOIN ' . Db::view('oxartextends') . ' e ON e.OXID = a.OXID'
+        $changed = self::CHANGED;
+        $sql = $this->selectFrom()
             . ' WHERE a.OXSHOPID = ?'
             . ' AND ' . $changed . ' < UNIX_TIMESTAMP()'
             . ' AND (' . $changed . ' > ? OR (' . $changed . ' = ? AND BINARY a.OXID > BINARY ?))'
-            . ' ORDER BY bs_changed ASC, BINARY a.OXID ASC'
+            . self::ORDER
             . ' LIMIT ' . ((int) $limit + 1);
 
         $rows = Db::all($sql, [Db::shopId(), $cursor->getTimestamp(), $cursor->getTimestamp(), $cursor->getId()]);
@@ -65,6 +72,31 @@ class ProductReader
             'products' => $products,
             'next_cursor' => $next,
             'has_more' => $hasMore,
+        ];
+    }
+
+    /**
+     * One article, active or inactive, as the item `products` returns, plus its variants (same
+     * item shape, same order as `products`). Variants of a variant do not exist, so a variant
+     * comes with an empty list.
+     *
+     * @return array|null ['product' => item, 'variants' => item[]]
+     */
+    public function findOne(string $articleId)
+    {
+        $row = Db::row($this->selectFrom() . ' WHERE a.OXID = ? AND a.OXSHOPID = ?', [$articleId, Db::shopId()]);
+        if ($row === null) {
+            return null;
+        }
+        $variants = [];
+        $variantRows = Db::all($this->selectFrom() . ' WHERE a.OXPARENTID = ? AND a.OXSHOPID = ?' . self::ORDER, [$articleId, Db::shopId()]);
+        foreach ($variantRows as $variantRow) {
+            $variants[] = $this->map($variantRow);
+        }
+
+        return [
+            'product' => $this->map($row),
+            'variants' => $variants,
         ];
     }
 
@@ -103,6 +135,16 @@ class ProductReader
         $row = Db::row('SELECT e.OXLONGDESC AS oxlongdesc FROM ' . Db::view('oxartextends') . ' e WHERE e.OXID = ?', [$articleId]);
 
         return $row === null ? '' : Format::text($row['oxlongdesc']);
+    }
+
+    /**
+     * The one SELECT both `products` and `product` read through.
+     */
+    private function selectFrom(): string
+    {
+        return 'SELECT ' . Db::select('a', self::COLUMNS) . ', e.OXLONGDESC AS oxlongdesc, ' . self::CHANGED . ' AS bs_changed'
+            . ' FROM ' . Db::view('oxarticles') . ' a'
+            . ' LEFT JOIN ' . Db::view('oxartextends') . ' e ON e.OXID = a.OXID';
     }
 
     private function map(array $row): array

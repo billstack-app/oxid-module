@@ -65,6 +65,7 @@ $authCases = [
     ['POST', 'ship', [], ['order_id' => 'x']],
     ['POST', 'stock', [], ['items' => []]],
     ['GET', 'products', [], null],
+    ['GET', 'product', ['id' => 'x'], null],
     ['POST', 'product_update', [], ['id' => 'x']],
     ['GET', 'does_not_exist', [], null],
 ];
@@ -392,6 +393,46 @@ foreach ($products as $product) {
 }
 bs_check($withImages > 0, 'demo articles expose image URLs');
 
+// ---------------------------------------------------------------- product (single read)
+// `product` and `products` share one reader; these equality checks keep them from drifting.
+$response = bs_request($bs, 'GET', 'product', ['id' => $art19]);
+bs_fixture($bs, 'product/simple.json', $response);
+bs_check($response['status'] === 200 && bs_is_json_response($response), 'product of a simple article answers 200 JSON');
+bs_check(is_array($response['json']) && array_keys($response['json']) === ['product', 'variants'], 'product answers {product, variants}');
+bs_check(isset($products[$art19]) && $response['json']['product'] === $products[$art19], 'product of a simple article equals its products item key for key');
+bs_check($response['json']['variants'] === [], 'product of a simple article has no variants');
+
+$expectedVariants = array_values(array_filter($products, function ($item) use ($parent) {
+    return $item['parent_id'] === $parent;
+}));
+$response = bs_request($bs, 'GET', 'product', ['id' => $parent]);
+bs_fixture($bs, 'product/parent.json', $response);
+bs_check($response['status'] === 200 && isset($products[$parent]) && $response['json']['product'] === $products[$parent], 'product of a variant parent equals its products item');
+bs_check(
+    array_column($response['json']['variants'], 'id') === array_column($expectedVariants, 'id')
+    && count($expectedVariants) === 2 && in_array($variantS, array_column($expectedVariants, 'id'), true) && in_array($variantM, array_column($expectedVariants, 'id'), true),
+    'product of a variant parent lists exactly the seeded variants in products order (' . implode(', ', array_column($response['json']['variants'], 'id')) . ')'
+);
+bs_check($response['json']['variants'] === $expectedVariants, 'each variant in product equals its products item');
+
+$response = bs_request($bs, 'GET', 'product', ['id' => $variantS]);
+bs_fixture($bs, 'product/variant.json', $response);
+bs_check(
+    $response['status'] === 200 && isset($products[$variantS]) && $response['json']['product'] === $products[$variantS]
+    && $response['json']['product']['parent_id'] === $parent && $response['json']['variants'] === [],
+    'product of a variant returns the variant with parent_id and no variants'
+);
+
+$response = bs_request($bs, 'GET', 'product', ['id' => 'bsdoesnotexist']);
+bs_expect_error($response, 404, 'product_not_found', 'product of an unknown article');
+bs_fixture($bs, 'product/not-found.json', $response);
+$response = bs_request($bs, 'GET', 'product');
+bs_expect_error($response, 422, 'invalid_id', 'product without id');
+bs_fixture($bs, 'product/missing-id.json', $response);
+$response = bs_request($bs, 'POST', 'product', ['id' => $art19], []);
+bs_expect_error($response, 405, 'method_not_allowed', 'POST on product');
+bs_fixture($bs, 'product/method-not-allowed.json', $response);
+
 // ---------------------------------------------------------------- product_update
 $beforeUpdate = time() - 1;
 $update = [
@@ -454,6 +495,44 @@ $response = bs_request($bs, 'GET', 'products', ['since' => (string) $beforeUpdat
 bs_fixture($bs, 'products/since-update.json', $response);
 $sinceIds = is_array($response['json']) ? array_column($response['json']['products'], 'id') : [];
 bs_check(in_array($art19, $sinceIds, true) && in_array($variantS, $sinceIds, true), 'products since the update contain the changed articles');
+$sinceItems = [];
+if (is_array($response['json'])) {
+    foreach ($response['json']['products'] as $item) {
+        $sinceItems[$item['id']] = $item;
+    }
+}
+
+// `product` after product_update: the stored values, and still the same item as `products`.
+$response = bs_request($bs, 'GET', 'product', ['id' => $art19]);
+bs_fixture($bs, 'product/after-update-simple.json', $response);
+$item = is_array($response['json']) ? $response['json']['product'] : null;
+bs_check(
+    $item !== null && $item['title'] === $update['title'] && $item['short_description'] === $update['short_description']
+    && $item['long_description'] === $update['long_description'] && $item['price'] === $update['price'] && $item['price_inherited'] === false,
+    'product reads back the simple article as updated'
+);
+bs_check(isset($sinceItems[$art19]) && $item === $sinceItems[$art19], 'product after the update equals the products item of the simple article');
+
+$response = bs_request($bs, 'GET', 'product', ['id' => $variantS]);
+bs_fixture($bs, 'product/after-update-variant.json', $response);
+$item = is_array($response['json']) ? $response['json']['product'] : null;
+bs_check(
+    $item !== null && $item['price'] === '9.99' && $item['price_inherited'] === false && $item['title'] === $variantTitleBefore
+    && $item['parent_id'] === $parent && $response['json']['variants'] === [],
+    'product reads back the variant price and keeps the variant title'
+);
+bs_check(isset($sinceItems[$variantS]) && $item === $sinceItems[$variantS], 'product after the update equals the products item of the variant');
+
+$response = bs_request($bs, 'GET', 'product', ['id' => $parent]);
+bs_fixture($bs, 'product/after-update-parent.json', $response);
+$item = is_array($response['json']) ? $response['json']['product'] : null;
+bs_check(
+    $item !== null && $item['short_description'] === 'Parent short text, set by Billstack' && $item['title'] === $rowsBefore[$parent]['OXTITLE'],
+    'product reads back the parent short text'
+);
+bs_check(isset($sinceItems[$parent]) && $item === $sinceItems[$parent], 'product after the update equals the products item of the parent');
+$variantIds = is_array($response['json']) ? array_column($response['json']['variants'], 'id') : [];
+bs_check(count($variantIds) === 2 && in_array($variantS, $variantIds, true) && in_array($variantM, $variantIds, true), 'parent still lists both variants after the updates');
 
 // ---------------------------------------------------------------- findings
 bs_write_findings($bs, $pdo, $setup, $scenarios, $moneyRows);

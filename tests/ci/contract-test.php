@@ -257,6 +257,34 @@ if (isset($scenarios['plain_gross'])) {
     bs_fixture($bs, 'order/plain_gross-after-ship.json', $response);
     $GLOBALS['bs_findings'][] = '**Shipping mail.** ' . ($mailsAfterFirst - $mailsBefore) . ' mail(s) after the first ship call, '
         . (bs_mail_count($bs) - $mailsAfterFirst) . ' after the repeat, the second code and the full column together (file-based sendmail stub on the web server).';
+
+    // Replacing a cancelled label's code (1.1.0). OXTRACKCODE is BSTEST0000001,BSTEST0000002 here.
+    $mailsBeforeReplace = bs_mail_count($bs);
+    $response = bs_request($bs, 'POST', 'ship', [], ['order_id' => $orderId, 'tracking_code' => 'BSTEST0000003', 'replaces_tracking_code' => 'BSTEST0000001', 'send_mail' => true]);
+    bs_fixture($bs, 'ship/replace.json', $response);
+    $json = $response['json'];
+    bs_check($response['status'] === 200 && $json['tracking_replaced'] === true && $json['tracking_added'] === false && $json['mail_sent'] === false && $json['tracking_code'] === 'BSTEST0000003,BSTEST0000002', 'a replacement takes the place of the cancelled code without a mail');
+    bs_check(bs_db_value($pdo, 'SELECT OXSENDDATE FROM oxorder WHERE OXID = ?', [$orderId]) === $sendDate, 'a replacement kept OXSENDDATE');
+    $replaceTimestamp = bs_db_value($pdo, 'SELECT UNIX_TIMESTAMP(OXTIMESTAMP) FROM oxorder WHERE OXID = ?', [$orderId]);
+
+    sleep(1);
+    $response = bs_request($bs, 'POST', 'ship', [], ['order_id' => $orderId, 'tracking_code' => 'BSTEST0000003', 'replaces_tracking_code' => 'BSTEST0000001', 'send_mail' => true]);
+    bs_fixture($bs, 'ship/replace-repeat.json', $response);
+    $json = $response['json'];
+    bs_check($response['status'] === 200 && $json['tracking_replaced'] === false && $json['tracking_added'] === false && $json['tracking_codes'] === ['BSTEST0000003', 'BSTEST0000002'], 'a repeated replacement changes nothing and still answers the new code');
+    bs_check(bs_db_value($pdo, 'SELECT UNIX_TIMESTAMP(OXTIMESTAMP) FROM oxorder WHERE OXID = ?', [$orderId]) === $replaceTimestamp, 'a repeated replacement did not touch the order row (OXTIMESTAMP unchanged)');
+
+    $response = bs_request($bs, 'POST', 'ship', [], ['order_id' => $orderId, 'tracking_code' => 'BSTEST0000004', 'replaces_tracking_code' => 'BSTEST0000099', 'send_mail' => false]);
+    bs_fixture($bs, 'ship/replace-old-missing.json', $response);
+    $json = $response['json'];
+    bs_check($response['status'] === 200 && $json['tracking_replaced'] === false && $json['tracking_added'] === true && $json['tracking_code'] === 'BSTEST0000003,BSTEST0000002,BSTEST0000004', 'a cancelled code not on the order appends the new one');
+
+    $response = bs_request($bs, 'POST', 'ship', [], ['order_id' => $orderId, 'tracking_code' => 'BSTEST0000004', 'replaces_tracking_code' => 'BSTEST0000002', 'send_mail' => false]);
+    bs_fixture($bs, 'ship/replace-new-present.json', $response);
+    $json = $response['json'];
+    bs_check($response['status'] === 200 && $json['tracking_replaced'] === true && $json['tracking_added'] === false && $json['tracking_code'] === 'BSTEST0000003,BSTEST0000004', 'a cancelled code next to an already stored new one only drops out');
+    bs_check(bs_mail_count($bs) === $mailsBeforeReplace, 'replacements produced no mail');
+    bs_check(bs_db_value($pdo, 'SELECT OXSENDDATE FROM oxorder WHERE OXID = ?', [$orderId]) === $sendDate, 'replacements kept OXSENDDATE');
 }
 if (isset($scenarios['variant'])) {
     $mailsBefore = bs_mail_count($bs);
@@ -285,6 +313,11 @@ bs_fixture($bs, 'ship/invalid-tracking-code.json', $response);
 $response = bs_request($bs, 'POST', 'ship', [], ['order_id' => 'x', 'tracking' => 'A']);
 bs_expect_error($response, 422, 'unknown_field', 'ship with an unknown field');
 bs_fixture($bs, 'ship/unknown-field.json', $response);
+$response = bs_request($bs, 'POST', 'ship', [], ['order_id' => 'x', 'replaces_tracking_code' => 'A']);
+bs_expect_error($response, 422, 'invalid_replaces_tracking_code', 'ship replacing a code without a tracking code');
+bs_fixture($bs, 'ship/replace-without-tracking-code.json', $response);
+$response = bs_request($bs, 'POST', 'ship', [], ['order_id' => 'x', 'tracking_code' => 'B', 'replaces_tracking_code' => 'A,C']);
+bs_expect_error($response, 422, 'invalid_replaces_tracking_code', 'ship replacing a code with a comma');
 
 // ---------------------------------------------------------------- stock
 $variantS = $setup['articles']['var_s'];

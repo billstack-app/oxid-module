@@ -220,10 +220,13 @@ JSON body:
 |---|---|---|---|
 | `order_id` | string | yes | OXID of the order |
 | `tracking_code` | string\|null | no | one code, no commas, at most 128 characters |
+| `replaces_tracking_code` | string\|null | no | since 1.1.0: the code of a cancelled label that `tracking_code` replaces; checked like `tracking_code`, only together with it |
 | `shipped_at` | string | no | ISO-8601 with offset; default now |
 | `send_mail` | bool | no | send OXID's own shipping mail on the first shipment; default `false` |
 
 Behaviour: the first call sets `OXSENDDATE` (and the tracking code) through the OXID order model and sends the shipping mail when `send_mail` is true. A call for an order that already has a send date never changes the date and never sends a mail. A new, different tracking code is appended to `OXTRACKCODE` comma-separated; the same code twice changes nothing. When the appended list would exceed the 128 characters of `OXTRACKCODE`, nothing is stored and `tracking_truncated` is `true`.
+
+Replacing (since 1.1.0): when `replaces_tracking_code` is in `OXTRACKCODE`, `tracking_code` takes its place in the same locked write; when `tracking_code` is there already, the cancelled code only drops out. `tracking_replaced` is then `true` and `tracking_added` is `false`. When the cancelled code is not in `OXTRACKCODE`, the call behaves as without the key (the new code is appended). A replaced list that would exceed the 128 characters is not stored either (`tracking_truncated`). A replacement never changes `OXSENDDATE` and never sends a mail. A repeat after a lost answer finds the cancelled code gone and the new one stored: nothing changes, both flags are `false`. A module before 1.1.0 refuses the key with `unknown_field`; callers send it only to a module whose `ping` reports `module_version` 1.1.0 or newer.
 
 Answer:
 
@@ -234,12 +237,13 @@ Answer:
 | `shipped_at` | string\|null, stored send date |
 | `tracking_code` | string, stored `OXTRACKCODE` |
 | `tracking_codes` | string[] |
-| `tracking_added` | bool |
+| `tracking_added` | bool, the new code was appended |
+| `tracking_replaced` | bool, since 1.1.0: the new code took the place of `replaces_tracking_code` |
 | `tracking_truncated` | bool |
 | `mail_requested` | bool |
 | `mail_sent` | bool, OXID reported the mail as sent |
 
-422 codes: `invalid_order_id`, `invalid_tracking_code`, `tracking_code_too_long` (with `max_length`), `invalid_shipped_at`, `invalid_send_mail`, `order_cancelled`, `order_not_finished` (with `trans_status`). 404: `order_not_found`.
+422 codes: `invalid_order_id`, `invalid_tracking_code`, `tracking_code_too_long` (with `max_length`), `invalid_replaces_tracking_code` (not a code, or sent without `tracking_code`), `invalid_shipped_at`, `invalid_send_mail`, `order_cancelled`, `order_not_finished` (with `trans_status`). 404: `order_not_found`.
 
 ### `stock` (POST)
 

@@ -18,7 +18,7 @@ $aModule = [
         'de' => 'Stellt Billstack eine mit Schlüssel geschützte JSON-Schnittstelle bereit: Bestellungen lesen, Versand mit Sendungsnummer melden, Bestände setzen, Artikel lesen und Titel, Texte und Preis bestehender Artikel ändern.',
         'en' => 'Provides Billstack with a key-protected JSON endpoint: read orders, report shipments with tracking codes, set stock, read articles and change title, texts and price of existing articles.',
     ],
-    'version' => '1.0.0',
+    'version' => '1.1.0',
     'author' => 'Billstack',
     'url' => '',
     'email' => '',

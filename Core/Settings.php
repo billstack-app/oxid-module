@@ -20,7 +20,7 @@ use OxidEsales\Eshop\Core\Registry;
 final class Settings
 {
     const MODULE_ID = 'billstack_connector';
-    const MODULE_VERSION = '1.0.0';
+    const MODULE_VERSION = '1.1.0';
     const CONTRACT_VERSION = 1;
     const API_KEY_SETTING = 'billstackApiKey';
     const MIN_KEY_LENGTH = 32;

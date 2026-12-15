@@ -20,12 +20,14 @@ use OxidEsales\Eshop\Core\Registry;
  * POST ship: marks an order as shipped the way the OXID admin does ("Jetzt versenden").
  *
  * The first call sets OXSENDDATE and may send the shop's own shipping mail. Every later call
- * only appends a new tracking code and never sends a mail again. The order row is locked
- * while it is read and written, so two parallel calls cannot both count as the first one.
+ * only appends a new tracking code and never sends a mail again. With `replaces_tracking_code`
+ * the new code takes the place of a cancelled one in OXTRACKCODE; a replacement never sends a
+ * mail. The order row is locked while it is read and written, so two parallel calls cannot
+ * both count as the first one.
  */
 class ShipAction implements Action
 {
-    const FIELDS = ['order_id', 'tracking_code', 'shipped_at', 'send_mail'];
+    const FIELDS = ['order_id', 'tracking_code', 'replaces_tracking_code', 'shipped_at', 'send_mail'];
 
     public function handle(): array
     {
@@ -33,13 +35,17 @@ class ShipAction implements Action
         Input::onlyKeys($body, self::FIELDS);
         $orderId = Input::oxid(isset($body['order_id']) ? $body['order_id'] : null, 'invalid_order_id');
         $trackingCode = $this->trackingCode(isset($body['tracking_code']) ? $body['tracking_code'] : null);
+        $replacesCode = $this->replacesTrackingCode(
+            isset($body['replaces_tracking_code']) ? $body['replaces_tracking_code'] : null,
+            $trackingCode
+        );
         $shippedAt = $this->shippedAt(isset($body['shipped_at']) ? $body['shipped_at'] : null);
         $sendMail = $this->sendMail(array_key_exists('send_mail', $body) ? $body['send_mail'] : false);
 
         $db = Db::connection();
         $db->startTransaction();
         try {
-            $outcome = $this->applyLocked($orderId, $trackingCode, $shippedAt);
+            $outcome = $this->applyLocked($orderId, $trackingCode, $replacesCode, $shippedAt);
             $db->commitTransaction();
         } catch (\Throwable $exception) {
             $db->rollbackTransaction();
@@ -47,7 +53,8 @@ class ShipAction implements Action
         }
 
         $mailSent = false;
-        if (!$outcome['already_shipped'] && $sendMail && $outcome['order'] !== null) {
+        // A replacement never mails: the shipping mail belongs to the first shipment.
+        if (!$outcome['already_shipped'] && !$outcome['tracking_replaced'] && $sendMail && $outcome['order'] !== null) {
             $mailSent = $this->sendShippingMail($outcome['order']);
         }
 
@@ -64,6 +71,7 @@ class ShipAction implements Action
             'tracking_code' => $storedCodes,
             'tracking_codes' => TrackingCodes::split($storedCodes),
             'tracking_added' => $outcome['tracking_added'],
+            'tracking_replaced' => $outcome['tracking_replaced'],
             'tracking_truncated' => $outcome['tracking_truncated'],
             'mail_requested' => $sendMail,
             'mail_sent' => $mailSent,
@@ -75,7 +83,7 @@ class ShipAction implements Action
      *
      * @throws ApiException
      */
-    private function applyLocked(string $orderId, string $trackingCode, string $shippedAt): array
+    private function applyLocked(string $orderId, string $trackingCode, string $replacesCode, string $shippedAt): array
     {
         $row = Db::row(
             'SELECT OXSENDDATE AS oxsenddate, OXTRACKCODE AS oxtrackcode, OXSTORNO AS oxstorno,'
@@ -95,9 +103,21 @@ class ShipAction implements Action
         $alreadyShipped = !Format::isEmptyDate($row['oxsenddate']);
         $codes = TrackingCodes::split((string) $row['oxtrackcode']);
         $trackingAdded = false;
+        $trackingReplaced = false;
         $trackingTruncated = false;
         $joined = TrackingCodes::join($codes);
-        if ($trackingCode !== '' && !in_array($trackingCode, $codes, true)) {
+        $replaced = TrackingCodes::replace($codes, $replacesCode, $trackingCode);
+        if ($replaced !== null) {
+            // The cancelled code is on the order: the new one takes its place (or, when the
+            // new one is there already, the cancelled one only drops out).
+            $candidate = TrackingCodes::join($replaced);
+            if (TrackingCodes::fits($candidate)) {
+                $joined = $candidate;
+                $trackingReplaced = true;
+            } else {
+                $trackingTruncated = true;
+            }
+        } elseif ($trackingCode !== '' && !in_array($trackingCode, $codes, true)) {
             $candidate = TrackingCodes::join(array_merge($codes, [$trackingCode]));
             if (TrackingCodes::fits($candidate)) {
                 $joined = $candidate;
@@ -108,7 +128,7 @@ class ShipAction implements Action
         }
 
         $order = null;
-        if (!$alreadyShipped || $trackingAdded) {
+        if (!$alreadyShipped || $trackingAdded || $trackingReplaced) {
             $order = oxNew(Order::class);
             if (!$order->load($orderId)) {
                 throw ApiException::notFound('order_not_found');
@@ -119,7 +139,7 @@ class ShipAction implements Action
                 $alreadyShipped ? (string) $row['oxsenddate'] : $shippedAt,
                 Field::T_RAW
             );
-            if ($trackingAdded) {
+            if ($trackingAdded || $trackingReplaced) {
                 $order->oxorder__oxtrackcode = new Field($joined, Field::T_RAW);
             }
             $order->save();
@@ -128,6 +148,7 @@ class ShipAction implements Action
         return [
             'already_shipped' => $alreadyShipped,
             'tracking_added' => $trackingAdded,
+            'tracking_replaced' => $trackingReplaced,
             'tracking_truncated' => $trackingTruncated,
             'order' => $alreadyShipped ? null : $order,
         ];
@@ -176,6 +197,30 @@ class ShipAction implements Action
         }
         if (!TrackingCodes::fits($code)) {
             throw ApiException::unprocessable('tracking_code_too_long', ['max_length' => TrackingCodes::COLUMN_LENGTH]);
+        }
+
+        return $code;
+    }
+
+    /**
+     * The cancelled code the new one replaces: one code checked like `tracking_code`, and only
+     * together with a `tracking_code`. Every failure is `invalid_replaces_tracking_code`.
+     *
+     * @param mixed $raw
+     *
+     * @throws ApiException
+     */
+    private function replacesTrackingCode($raw, string $trackingCode): string
+    {
+        if ($raw === null) {
+            return '';
+        }
+        if (!is_string($raw) || $trackingCode === '') {
+            throw ApiException::unprocessable('invalid_replaces_tracking_code');
+        }
+        $code = trim($raw);
+        if ($code === '' || preg_match('/[\x00-\x1F\x7F,]/', $code) || !TrackingCodes::fits($code)) {
+            throw ApiException::unprocessable('invalid_replaces_tracking_code');
         }
 
         return $code;

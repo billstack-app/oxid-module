@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.0
+
+- `orders` and `order`: lines carry `personalization`, the decoded `OXPERSPARAM` as a list of `{key, value}`. An unreadable value gives an empty list.
+- `products` and `product`: new keys `configurable`, `categories` (with their path), `main_category_id`, `seo_url`, `seo_keywords` and `seo_description`. Reading never makes the shop generate an SEO URL; without a current one `seo_url` is `null`.
+- New action `categories` (GET): the categories an article can be assigned to, with path and active flag.
+- `product_update` takes the optional `stock_flag`, `categories`, `seo_url`, `seo_keywords` and `seo_description` and answers with all of them as stored. A changed SEO URL is stored as in the OXID admin, so the shop redirects the previous one with a 301. New 422 codes `invalid_stock_flag`, `invalid_categories`, `category_not_found`, `invalid_seo_url`, `seo_url_too_long`, `invalid_seo_keywords`, `seo_keywords_too_long`, `invalid_seo_description`, `seo_description_too_long`.
+- `product_update` saves the article itself only when one of its own fields was sent.
+- Contract version stays 1 (additive change). `ping` reports `module_version` 1.2.0.
+
 ## 1.1.0
 
 - `ship` takes the optional `replaces_tracking_code`: the new tracking code takes the place of a cancelled label's code in `OXTRACKCODE` instead of being appended. A replacement never changes the send date and never sends a mail; a repeat changes nothing. The answer carries `tracking_replaced`. New 422 code `invalid_replaces_tracking_code`.

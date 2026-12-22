@@ -48,7 +48,7 @@ foreach (glob($bs['state_dir'] . '/scenario-*.json') as $file) {
 ksort($scenarios);
 $expectedScenarios = [
     'delivery_address', 'discount', 'gift_wrapping', 'line_cancelled', 'line_cancelled_model_only', 'net_mode',
-    'order_cancelled', 'payment_aborted', 'plain_gross', 'prepayment_unpaid', 'shipping_payment_cost',
+    'order_cancelled', 'payment_aborted', 'personalization', 'personalization_corrupt', 'plain_gross', 'prepayment_unpaid', 'shipping_payment_cost',
     'three_vat_rates', 'variant', 'voucher',
 ];
 $missingScenarios = array_values(array_diff($expectedScenarios, array_keys($scenarios)));
@@ -67,6 +67,7 @@ $authCases = [
     ['GET', 'products', [], null],
     ['GET', 'product', ['id' => 'x'], null],
     ['POST', 'product_update', [], ['id' => 'x']],
+    ['GET', 'categories', [], null],
     ['GET', 'does_not_exist', [], null],
 ];
 foreach ($authCases as $case) {
@@ -145,6 +146,18 @@ bs_fixture($bs, 'order/not-found.json', $response);
 $response = bs_request($bs, 'GET', 'order');
 bs_expect_error($response, 422, 'invalid_id', 'order without id');
 
+foreach (['personalization', 'personalization_corrupt'] as $name) {
+    if (!isset($scenarios[$name])) {
+        continue;
+    }
+    $order = bs_get_order($bs, $scenarios[$name]['order_id']);
+    // Lines come ordered by their random OXID.
+    $expected = array_map('bs_json', $scenarios[$name]['measurements']['expected']);
+    $actual = $order === null ? [] : array_map('bs_json', array_column($order['lines'], 'personalization'));
+    sort($expected);
+    sort($actual);
+    bs_check($actual === $expected, "order $name: personalization per line as entered (" . implode(' ', $actual) . ')');
+}
 if (isset($scenarios['delivery_address'])) {
     $order = bs_get_order($bs, $scenarios['delivery_address']['order_id']);
     bs_check($order !== null && $order['has_delivery_address'] === true && $order['delivery_address']['city'] === 'Beispielort', 'separate delivery address is exposed');
@@ -367,6 +380,7 @@ bs_expect_error($response, 422, 'no_items', 'stock without items');
 // ---------------------------------------------------------------- products
 // Rows changed during the current second are held back by design; let the stock writes age.
 sleep(2);
+$checksumsBeforeReads = bs_checksums($pdo);
 $cursor = null;
 $page = 0;
 $products = [];
@@ -567,6 +581,258 @@ bs_check(isset($sinceItems[$parent]) && $item === $sinceItems[$parent], 'product
 $variantIds = is_array($response['json']) ? array_column($response['json']['variants'], 'id') : [];
 bs_check(count($variantIds) === 2 && in_array($variantS, $variantIds, true) && in_array($variantM, $variantIds, true), 'parent still lists both variants after the updates');
 
+// ---------------------------------------------------------------- listing data: read
+$cup = $setup['articles']['cup'];
+$plain = $setup['articles']['plain'];
+$categories = $setup['listing']['categories'];
+$seoUrls = $setup['listing']['seo_urls'];
+$seoTexts = $setup['listing']['seo_texts'];
+$kidsPath = 'Billstack Tassen & Becher > Für Kinder';
+
+$response = bs_request($bs, 'GET', 'product', ['id' => $cup]);
+bs_fixture($bs, 'product/customisable.json', $response);
+$item = is_array($response['json']) && isset($response['json']['product']) ? $response['json']['product'] : [];
+bs_check(isset($products[$cup]) && $item === $products[$cup], 'product with categories and SEO data equals its products item');
+bs_check($item !== [] && $item['configurable'] === true, 'configurable article is reported');
+bs_check($item !== [] && $item['stock_flag'] === 1, 'stock_flag is an int');
+bs_check(
+    $item !== [] && $item['categories'] === [['id' => $categories['kids'], 'title' => $kidsPath], ['id' => $categories['gifts'], 'title' => 'Billstack Geschenke']]
+    && $item['main_category_id'] === $categories['kids'],
+    'categories come with their path, the main category first'
+);
+bs_check($item !== [] && $item['seo_url'] === $seoUrls['cup'] && preg_match('/^[A-Za-z0-9\/-]+\.html$/', $item['seo_url']) === 1, 'seo_url is the URL the shop generated for the main category (' . $seoUrls['cup'] . ')');
+bs_check($item !== [] && $item['seo_keywords'] === $seoTexts['keywords'] && $item['seo_description'] === $seoTexts['description'], 'keywords and description are delivered decoded');
+bs_check(
+    strpos((string) bs_db_value($pdo, 'SELECT OXKEYWORDS FROM oxobject2seodata WHERE OXOBJECTID = ?', [$cup]), 'Größe &amp; Farbe, &quot;Kinder&quot;') !== false,
+    'OXID stores the keywords HTML-encoded'
+);
+bs_check(isset($products[$parent]) && $products[$parent]['configurable'] === true && $products[$variantS]['configurable'] === false, 'configurable is the own value, a variant does not inherit it');
+bs_check($products[$parent]['main_category_id'] === $categories['gifts'], 'variant parent reports its category');
+bs_check(
+    $products[$variantS]['categories'] === [] && $products[$variantS]['main_category_id'] === null && $products[$variantS]['seo_url'] === $seoUrls['var_s'],
+    'variant reports no categories of its own, its seo_url is the one below the parent category (' . $seoUrls['var_s'] . ')'
+);
+
+$response = bs_request($bs, 'GET', 'product', ['id' => $plain]);
+bs_fixture($bs, 'product/without-category.json', $response);
+$item = is_array($response['json']) && isset($response['json']['product']) ? $response['json']['product'] : [];
+bs_check(
+    $item !== [] && $item['configurable'] === false && $item['categories'] === [] && $item['main_category_id'] === null
+    && $item['seo_url'] === null && $item['seo_keywords'] === '' && $item['seo_description'] === '',
+    'article without category and SEO data reports empty values, seo_url null'
+);
+$badCategories = [];
+foreach ($products as $product) {
+    $titles = array_column($product['categories'], 'title');
+    $firstId = $product['categories'] === [] ? null : $product['categories'][0]['id'];
+    if ($product['main_category_id'] !== $firstId || in_array('', $titles, true)) {
+        $badCategories[] = $product['id'];
+    }
+}
+bs_check($badCategories === [], 'main_category_id is the first category of every article and every category has a title' . ($badCategories ? ' (' . implode(', ', array_slice($badCategories, 0, 10)) . ')' : ''));
+
+$response = bs_request($bs, 'GET', 'categories');
+bs_fixture($bs, 'categories/all.json', $response);
+$listed = [];
+if (is_array($response['json']) && isset($response['json']['categories'])) {
+    foreach ($response['json']['categories'] as $category) {
+        $listed[$category['id']] = $category;
+    }
+}
+bs_check($response['status'] === 200 && is_array($response['json']) && array_keys($response['json']) === ['categories'], 'categories answers {categories}');
+bs_check(isset($listed[$categories['kids']]) && $listed[$categories['kids']] === ['id' => $categories['kids'], 'title' => $kidsPath, 'active' => true], 'categories lists a subcategory with its path');
+bs_check(isset($listed[$categories['archive']]) && $listed[$categories['archive']]['active'] === false, 'categories lists an inactive category with active false');
+bs_check(!isset($listed[$categories['price']]), 'categories leaves out a price category');
+$categoryCount = (int) bs_db_value($pdo, 'SELECT COUNT(*) FROM oxcategories WHERE OXSHOPID = 1 AND OXPRICETO = 0', []);
+bs_check(count($listed) === $categoryCount, 'categories lists every assignable category (' . count($listed) . " of $categoryCount)");
+$response = bs_request($bs, 'POST', 'categories', [], []);
+bs_expect_error($response, 405, 'method_not_allowed', 'POST on categories');
+bs_check(bs_checksums($pdo) === $checksumsBeforeReads, 'products, product and categories wrote nothing (SEO and category tables unchanged)');
+
+// ---------------------------------------------------------------- listing data: SEO texts
+$before = bs_listing_state($pdo, $cup);
+$description = 'Schöne Tasse für Groß & Klein, "handgemacht", Oma\'s Liebling';
+$product = bs_update($bs, 'seo-description', ['id' => $cup, 'seo_description' => $description]);
+$after = bs_listing_state($pdo, $cup);
+bs_check($product['seo_description'] === $description && $product['seo_keywords'] === $seoTexts['keywords'], 'seo_description round trip with umlauts, & and quotes, keywords unchanged');
+bs_check_only_changed($before, $after, ['oxobject2seodata'], 'seo_description alone');
+bs_check($after['oxobject2seodata'][0]['OXKEYWORDS'] === $before['oxobject2seodata'][0]['OXKEYWORDS'], 'seo_description alone keeps the stored keywords byte for byte');
+
+$before = $after;
+$keywords = 'Tasse, Löwe & Bär, "Name"';
+$product = bs_update($bs, 'seo-keywords', ['id' => $cup, 'seo_keywords' => $keywords]);
+$after = bs_listing_state($pdo, $cup);
+bs_check($product['seo_keywords'] === $keywords && $product['seo_description'] === $description && $product['seo_url'] === $seoUrls['cup'], 'seo_keywords round trip with umlauts, & and quotes, description and URL unchanged');
+bs_check_only_changed($before, $after, ['oxobject2seodata'], 'seo_keywords alone');
+bs_check($after['oxseo'][0]['OXFIXED'] === $before['oxseo'][0]['OXFIXED'], 'seo_keywords alone keeps the URL generated by the shop unfixed');
+
+// Before the first shop page is opened below: a page view may generate URLs for other articles.
+$product = bs_update($bs, 'seo-keywords-without-url', ['id' => $plain, 'seo_keywords' => 'Ohne Kategorie']);
+bs_check($product['seo_keywords'] === 'Ohne Kategorie' && $product['seo_url'] === null, 'keywords of an article without a URL are stored, seo_url stays null');
+bs_check(bs_rows($pdo, 'SELECT * FROM oxseo WHERE OXOBJECTID = ?', [$plain]) === [], 'keywords alone create no SEO URL');
+
+// ---------------------------------------------------------------- listing data: SEO URL
+$before = $after;
+$firstUrl = 'Billstack-Test/Namenstasse-Neu.html';
+$product = bs_update($bs, 'seo-url', ['id' => $cup, 'seo_url' => $firstUrl]);
+$after = bs_listing_state($pdo, $cup);
+bs_check($product['seo_url'] === $firstUrl && $product['seo_keywords'] === $keywords && $product['seo_description'] === $description, 'seo_url is stored as sent, both texts stay');
+bs_check_only_changed($before, $after, ['oxseo'], 'seo_url alone');
+$row = bs_rows($pdo, 'SELECT * FROM oxseo WHERE OXOBJECTID = ? AND OXPARAMS = ?', [$cup, $categories['kids']]);
+bs_check(count($row) === 1 && (int) $row[0]['OXFIXED'] === 1 && (int) $row[0]['OXEXPIRED'] === 0 && strpos($row[0]['OXSTDURL'], 'cnid=' . $categories['kids']) !== false, 'the new URL is fixed, not expired, and its standard URL carries the category');
+bs_check_redirect($bs, $seoUrls['cup'], $firstUrl, 'the URL the shop had generated');
+$page = bs_shop_page($bs, $firstUrl);
+bs_check(!in_array($page['status'], [0, 301, 404], true), "the new URL is known to the shop (HTTP {$page['status']})");
+
+$before = bs_listing_state($pdo, $cup);
+$product = bs_update($bs, 'seo-url-repeat', ['id' => $cup, 'seo_url' => $firstUrl]);
+bs_check_only_changed($before, bs_listing_state($pdo, $cup), [], 'the stored seo_url sent again');
+
+$product = bs_update($bs, 'seo-url-cleaned', ['id' => $cup, 'seo_url' => '/Billstack-Test/Größe & Name']);
+$cleanedUrl = (string) $product['seo_url'];
+bs_check(preg_match('/^Billstack-Test\/[A-Za-z0-9-]+\.html$/', $cleanedUrl) === 1, "OXID cleans a URL with umlauts, spaces and & ($cleanedUrl)");
+bs_check_redirect($bs, $firstUrl, $cleanedUrl, 'the previous URL');
+bs_check_redirect($bs, $seoUrls['cup'], $cleanedUrl, 'the URL before the previous one');
+$GLOBALS['bs_findings'][] = "**SEO URL.** Sent `/Billstack-Test/Größe & Name`, stored `$cleanedUrl`. The page behind a new URL answered HTTP {$page['status']}.";
+
+$takenUrl = $seoUrls['art07'];
+$ownerBefore = bs_listing_state($pdo, $setup['articles']['art07']);
+$product = bs_update($bs, 'seo-url-taken', ['id' => $cup, 'seo_url' => $takenUrl]);
+$suffixedUrl = (string) $product['seo_url'];
+bs_check($suffixedUrl !== $takenUrl && strpos($suffixedUrl, basename($takenUrl, '.html')) === 0 && substr($suffixedUrl, -5) === '.html', "a URL taken by another article is stored with OXID's suffix ($takenUrl -> $suffixedUrl)");
+bs_check(bs_listing_state($pdo, $setup['articles']['art07']) === $ownerBefore, 'the article that owns the URL keeps it');
+$before = bs_listing_state($pdo, $cup);
+$product = bs_update($bs, 'seo-url-taken-repeat', ['id' => $cup, 'seo_url' => $takenUrl]);
+bs_check($product['seo_url'] === $suffixedUrl, 'the taken URL sent again gives the same stored URL');
+bs_check(bs_without_timestamps($before) === bs_without_timestamps(bs_listing_state($pdo, $cup)), 'the taken URL sent again changes no stored value');
+
+// An article without a category.
+$plainUrl = 'Billstack-Test/Ohne-Kategorie-A.html';
+$product = bs_update($bs, 'seo-url-without-category', ['id' => $plain, 'seo_url' => $plainUrl]);
+bs_check($product['seo_url'] === $plainUrl && $product['seo_keywords'] === 'Ohne Kategorie', 'seo_url of an article without a category is stored');
+$product = bs_update($bs, 'seo-url-without-category-change', ['id' => $plain, 'seo_url' => 'Billstack-Test/Ohne-Kategorie-B.html']);
+bs_check_redirect($bs, $plainUrl, 'Billstack-Test/Ohne-Kategorie-B.html', 'the previous URL of an article without a category');
+$product = bs_update($bs, 'seo-url-without-category-taken', ['id' => $plain, 'seo_url' => $takenUrl]);
+$plainSuffixed = $product['seo_url'];
+$product = bs_update($bs, 'seo-url-without-category-taken-repeat', ['id' => $plain, 'seo_url' => $takenUrl, 'seo_keywords' => 'Ohne Kategorie, neu']);
+bs_check($plainSuffixed !== null && $product['seo_url'] === $plainSuffixed && $product['seo_keywords'] === 'Ohne Kategorie, neu', 'a taken URL sent again without a category keeps the stored URL and still stores the keywords');
+$row = bs_rows($pdo, 'SELECT OXFIXED, OXEXPIRED FROM oxseo WHERE OXOBJECTID = ? AND OXPARAMS = ?', [$plain, '']);
+bs_check(count($row) === 1 && (int) $row[0]['OXFIXED'] === 1 && (int) $row[0]['OXEXPIRED'] === 0, 'and leaves the row fixed and not expired');
+
+// ---------------------------------------------------------------- listing data: stock flag
+foreach ([2, 3, 4, 1] as $flag) {
+    $rowsBefore = bs_article_rows($pdo, [$cup]);
+    $product = bs_update($bs, 'stock-flag-' . $flag, ['id' => $cup, 'stock_flag' => $flag]);
+    bs_check($product['stock_flag'] === $flag, "stock_flag $flag is stored");
+    bs_check_written_columns($pdo, $rowsBefore, $cup, ['OXSTOCKFLAG'], "simple article (stock_flag $flag)");
+}
+$rowsBefore = bs_article_rows($pdo, [$parent, $variantS, $variantM]);
+$longBefore = bs_db_value($pdo, 'SELECT OXLONGDESC FROM oxartextends WHERE OXID = ?', [$variantM]);
+$product = bs_update($bs, 'variant-stock-flag', ['id' => $variantM, 'stock_flag' => 4]);
+bs_check($product['stock_flag'] === 4 && $product['title'] === $rowsBefore[$variantM]['OXTITLE'], 'stock_flag of a variant is stored, its title is not taken from the parent');
+bs_check(bs_db_value($pdo, 'SELECT OXLONGDESC FROM oxartextends WHERE OXID = ?', [$variantM]) === $longBefore, 'stock_flag of a variant keeps its long description');
+bs_check_written_columns($pdo, $rowsBefore, $variantM, ['OXSTOCKFLAG'], 'variant (stock_flag)');
+bs_check_written_columns($pdo, $rowsBefore, $parent, [], 'variant parent during the stock_flag update');
+
+// ---------------------------------------------------------------- listing data: categories
+$before = bs_listing_state($pdo, $cup);
+$timesBefore = array_column($before['oxobject2category'], 'OXTIME', 'OXCATNID');
+$product = bs_update($bs, 'categories-add', ['id' => $cup, 'categories' => [$categories['archive'], $categories['gifts'], $categories['kids']]]);
+$after = bs_listing_state($pdo, $cup);
+$times = array_column($after['oxobject2category'], 'OXTIME', 'OXCATNID');
+bs_check(array_column($product['categories'], 'id') === [$categories['kids'], $categories['gifts'], $categories['archive']] && $product['main_category_id'] === $categories['kids'], 'an added category goes to the end, the main category stays whatever the order of the request');
+bs_check($times[$categories['kids']] === $timesBefore[$categories['kids']] && $times[$categories['gifts']] === $timesBefore[$categories['gifts']], 'remaining assignments keep their OXTIME');
+bs_check($product['seo_url'] === $suffixedUrl, 'a fixed URL stays when a category is added');
+bs_check_only_changed($before, $after, ['oxseo', 'oxobject2category'], 'categories alone (change time of the article included)');
+
+$before = $after;
+$product = bs_update($bs, 'categories-repeat', ['id' => $cup, 'categories' => [$categories['kids'], $categories['gifts'], $categories['archive']]]);
+bs_check_only_changed($before, bs_listing_state($pdo, $cup), [], 'the stored categories sent again');
+
+$product = bs_update($bs, 'categories-remove-main', ['id' => $cup, 'categories' => [$categories['archive'], $categories['gifts']]]);
+bs_check($product['main_category_id'] === $categories['gifts'] && array_column($product['categories'], 'id') === [$categories['gifts'], $categories['archive']], 'when the main category goes, the oldest remaining one takes its place');
+bs_check((string) bs_db_value($pdo, 'SELECT OXTIME FROM oxobject2category WHERE OXOBJECTID = ? AND OXCATNID = ?', [$cup, $categories['gifts']]) === '0', 'the new main category has OXTIME 0 as the admin sets it');
+bs_check($product['seo_url'] === null, 'a new main category has no URL until the shop generates one or one is sent');
+$product = bs_update($bs, 'seo-url-new-main-category', ['id' => $cup, 'seo_url' => $suffixedUrl]);
+bs_check($product['seo_url'] === $suffixedUrl, 'the URL of the former main category can be taken over without a suffix');
+
+$before = bs_listing_state($pdo, $cup);
+$response = bs_request($bs, 'POST', 'product_update', [], ['id' => $cup, 'title' => 'Darf nicht gespeichert werden', 'categories' => [$categories['kids'], 'bsdoesnotexist']]);
+bs_expect_error($response, 422, 'category_not_found', 'product_update with an unknown category');
+bs_fixture($bs, 'product_update/category-not-found.json', $response);
+bs_check(is_array($response['json']) && isset($response['json']['categories']) && $response['json']['categories'] === ['bsdoesnotexist'], 'category_not_found names the unknown ids');
+bs_check_only_changed($before, bs_listing_state($pdo, $cup), [], 'an unknown category');
+
+$product = bs_update($bs, 'categories-empty', ['id' => $cup, 'categories' => []]);
+bs_check($product['categories'] === [] && $product['main_category_id'] === null && bs_rows($pdo, 'SELECT * FROM oxobject2category WHERE OXOBJECTID = ?', [$cup]) === [], 'an empty list removes every category');
+
+// A URL the shop generated itself expires with a category change, like after a change in the admin.
+$product = bs_update($bs, 'categories-generated-url', ['id' => $parent, 'categories' => [$categories['gifts'], $categories['cups']]]);
+bs_check($product['main_category_id'] === $categories['gifts'] && $product['seo_url'] === null, 'a generated URL is null after a category change until the shop generates it again');
+
+$all = [
+    'id' => $cup,
+    'title' => 'Billstack Namenstasse, neu',
+    'short_description' => 'Alles in einem Aufruf',
+    'long_description' => '<p>Neu &amp; schön</p>',
+    'price' => '15.90',
+    'stock_flag' => 4,
+    'categories' => [$categories['cups'], $categories['gifts']],
+    'seo_url' => 'Billstack-Test/Alles-Neu.html',
+    'seo_keywords' => 'Alles, neu',
+    'seo_description' => 'Alles in einem Aufruf geändert',
+];
+$rowsBefore = bs_article_rows($pdo, [$cup]);
+$product = bs_update($bs, 'all-fields', $all);
+$different = [];
+foreach ($all as $key => $value) {
+    $stored = $key === 'categories' ? array_column($product['categories'], 'id') : $product[$key];
+    if ($stored !== $value) {
+        $different[] = $key;
+    }
+}
+bs_check($different === [], 'product_update with every field stores every field' . ($different ? ' (differs: ' . implode(', ', $different) . ')' : ''));
+bs_check($product['main_category_id'] === $categories['cups'], 'without a remaining category the first one of the list becomes the main category');
+bs_check_written_columns($pdo, $rowsBefore, $cup, ['OXTITLE', 'OXSHORTDESC', 'OXPRICE', 'OXSTOCKFLAG'], 'every field');
+
+$response = bs_request($bs, 'GET', 'product', ['id' => $cup]);
+bs_fixture($bs, 'product/after-update-customisable.json', $response);
+
+// ---------------------------------------------------------------- listing data: validation
+$invalid = [
+    ['stock_flag', 0, 'invalid_stock_flag'],
+    ['stock_flag', 5, 'invalid_stock_flag'],
+    ['stock_flag', '2', 'invalid_stock_flag'],
+    ['stock_flag', null, 'invalid_stock_flag'],
+    ['categories', 'x', 'invalid_categories'],
+    ['categories', null, 'invalid_categories'],
+    ['categories', [''], 'invalid_categories'],
+    ['categories', [['id' => 'x']], 'invalid_categories'],
+    ['categories', ['main' => $categories['kids']], 'invalid_categories'],
+    ['seo_url', '', 'invalid_seo_url'],
+    ['seo_url', '/', 'invalid_seo_url'],
+    ['seo_url', 'https://example.invalid/x.html', 'invalid_seo_url'],
+    ['seo_url', 'x.html?a=b', 'invalid_seo_url'],
+    ['seo_url', 7, 'invalid_seo_url'],
+    ['seo_url', str_repeat('x', 2001), 'seo_url_too_long'],
+    ['seo_keywords', ['x'], 'invalid_seo_keywords'],
+    ['seo_keywords', str_repeat('ä', 10001), 'seo_keywords_too_long'],
+    ['seo_description', null, 'invalid_seo_description'],
+    ['seo_description', str_repeat('ä', 10001), 'seo_description_too_long'],
+];
+$before = bs_listing_state($pdo, $cup);
+$fixtureNames = [];
+foreach ($invalid as $case) {
+    list($field, $value, $code) = $case;
+    $response = bs_request($bs, 'POST', 'product_update', [], ['id' => $cup, $field => $value]);
+    bs_expect_error($response, 422, $code, "product_update with $field " . substr((string) json_encode($value), 0, 40));
+    if (!isset($fixtureNames[$code])) {
+        $fixtureNames[$code] = true;
+        bs_fixture($bs, 'product_update/' . str_replace('_', '-', $code) . '.json', $response);
+    }
+}
+bs_check_only_changed($before, bs_listing_state($pdo, $cup), [], 'refused values');
+
 // ---------------------------------------------------------------- findings
 bs_write_findings($bs, $pdo, $setup, $scenarios, $moneyRows);
 
@@ -706,6 +972,135 @@ function bs_db_value(PDO $pdo, $sql, array $params)
     $value = $statement->fetchColumn();
 
     return $value === false ? null : (string) $value;
+}
+
+/**
+ * @return array[]
+ */
+function bs_rows(PDO $pdo, $sql, array $params)
+{
+    $statement = $pdo->prepare($sql);
+    $statement->execute($params);
+
+    return $statement->fetchAll();
+}
+
+/**
+ * Content checksums of the tables a GET must leave alone.
+ */
+function bs_checksums(PDO $pdo)
+{
+    return $pdo->query('CHECKSUM TABLE oxseo, oxseohistory, oxobject2seodata, oxobject2category')->fetchAll();
+}
+
+/**
+ * Every stored row product_update can touch for one article, by table.
+ */
+function bs_listing_state(PDO $pdo, $articleId)
+{
+    return [
+        'oxarticles' => bs_rows($pdo, 'SELECT * FROM oxarticles WHERE OXID = ?', [$articleId]),
+        'oxartextends' => bs_rows($pdo, 'SELECT * FROM oxartextends WHERE OXID = ?', [$articleId]),
+        'oxseo' => bs_rows($pdo, 'SELECT * FROM oxseo WHERE OXOBJECTID = ? ORDER BY OXLANG, OXPARAMS', [$articleId]),
+        'oxobject2seodata' => bs_rows($pdo, 'SELECT * FROM oxobject2seodata WHERE OXOBJECTID = ? ORDER BY OXLANG', [$articleId]),
+        'oxobject2category' => bs_rows($pdo, 'SELECT * FROM oxobject2category WHERE OXOBJECTID = ? ORDER BY OXID', [$articleId]),
+    ];
+}
+
+function bs_without_timestamps(array $state)
+{
+    foreach ($state as $table => $rows) {
+        foreach (array_keys($rows) as $index) {
+            unset($state[$table][$index]['OXTIMESTAMP']);
+        }
+    }
+
+    return $state;
+}
+
+/**
+ * @param string[] $tables exactly the tables that may differ, OXTIMESTAMP included
+ */
+function bs_check_only_changed(array $before, array $after, array $tables, $label)
+{
+    $changed = [];
+    foreach ($before as $table => $rows) {
+        if ($rows !== $after[$table]) {
+            $changed[] = $table;
+        }
+    }
+    bs_check(
+        $changed === $tables,
+        "product_update, $label: changed " . ($tables === [] ? 'nothing' : 'only ' . implode(', ', $tables))
+        . ($changed === $tables ? '' : ' (changed: ' . ($changed === [] ? 'nothing' : implode(', ', $changed)) . ')')
+    );
+}
+
+/**
+ * Sends product_update, stores the answer as a fixture and compares it with `product`.
+ *
+ * @return array the answered product; every key null when the call failed
+ */
+function bs_update(array $bs, $fixture, array $body)
+{
+    $keys = [
+        'id', 'title', 'short_description', 'long_description', 'stock_flag', 'updated_at',
+        'categories', 'main_category_id', 'seo_url', 'seo_keywords', 'seo_description',
+    ];
+    $response = bs_request($bs, 'POST', 'product_update', [], $body);
+    bs_fixture($bs, "product_update/$fixture.json", $response);
+    $ok = $response['status'] === 200 && is_array($response['json']) && isset($response['json']['product']);
+    bs_check($ok, "product_update $fixture answers 200" . ($ok ? '' : " (got {$response['status']} " . substr($response['body'], 0, 120) . ')'));
+    if (!$ok) {
+        return array_merge(array_fill_keys($keys, null), ['price' => null, 'categories' => []]);
+    }
+    $product = $response['json']['product'];
+    $read = bs_request($bs, 'GET', 'product', ['id' => $body['id']]);
+    $item = is_array($read['json']) && isset($read['json']['product']) ? $read['json']['product'] : [];
+    $different = [];
+    foreach ($keys as $key) {
+        if (!array_key_exists($key, $product) || !array_key_exists($key, $item) || $product[$key] !== $item[$key]) {
+            $different[] = $key;
+        }
+    }
+    bs_check($different === [], "product_update $fixture answers what product reads afterwards" . ($different ? ' (differs: ' . implode(', ', $different) . ')' : ''));
+
+    return $product;
+}
+
+/**
+ * A shop page by its SEO URL, without following redirects.
+ */
+function bs_shop_page(array $bs, $seoUrl)
+{
+    $context = stream_context_create(['http' => [
+        'method' => 'GET',
+        'ignore_errors' => true,
+        'follow_location' => 0,
+        'timeout' => 120,
+        'protocol_version' => 1.1,
+        'header' => 'Connection: close',
+    ]]);
+    @file_get_contents($bs['base_url'] . '/' . $seoUrl, false, $context);
+    $page = ['status' => 0, 'location' => ''];
+    foreach (isset($http_response_header) ? $http_response_header : [] as $header) {
+        if (preg_match('#^HTTP/\S+\s+(\d{3})#', $header, $match)) {
+            $page['status'] = (int) $match[1];
+        } elseif (stripos($header, 'Location:') === 0) {
+            $page['location'] = trim(substr($header, 9));
+        }
+    }
+
+    return $page;
+}
+
+function bs_check_redirect(array $bs, $oldUrl, $newUrl, $label)
+{
+    $page = bs_shop_page($bs, $oldUrl);
+    bs_check(
+        $page['status'] === 301 && $page['location'] === $bs['base_url'] . '/' . $newUrl,
+        "$label answers 301 to the new one ($oldUrl -> $newUrl" . ($page['status'] === 301 ? '' : ", got HTTP {$page['status']}") . ", Location {$page['location']})"
+    );
 }
 
 /**

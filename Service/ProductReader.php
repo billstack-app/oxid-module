@@ -16,7 +16,7 @@ use Billstack\OxidModule\Core\Format;
  * Texts, stock and the own price come straight from the row. Effective VAT rate, inherited
  * price and image URLs come from the Article model, because OXID resolves them at runtime
  * (variant inherits from parent, VAT can come from a category, pictures from the master
- * folder or a CDN host).
+ * folder or a CDN host). Categories and SEO data come from ListingReader, once per page.
  */
 class ProductReader
 {
@@ -25,7 +25,7 @@ class ProductReader
     const COLUMNS = [
         'OXID', 'OXPARENTID', 'OXARTNUM', 'OXEAN', 'OXTITLE', 'OXSHORTDESC', 'OXPRICE', 'OXVAT',
         'OXSTOCK', 'OXSTOCKFLAG', 'OXVARSTOCK', 'OXVARCOUNT', 'OXWEIGHT', 'OXACTIVE',
-        'OXVARNAME', 'OXVARSELECT',
+        'OXVARNAME', 'OXVARSELECT', 'OXISCONFIGURABLE',
     ];
 
     /**
@@ -63,13 +63,8 @@ class ProductReader
             $next = (new Cursor((int) $last['bs_changed'], (string) $last['oxid']))->encode();
         }
 
-        $products = [];
-        foreach ($rows as $row) {
-            $products[] = $this->map($row);
-        }
-
         return [
-            'products' => $products,
+            'products' => $this->mapAll($rows),
             'next_cursor' => $next,
             'has_more' => $hasMore,
         ];
@@ -88,15 +83,12 @@ class ProductReader
         if ($row === null) {
             return null;
         }
-        $variants = [];
         $variantRows = Db::all($this->selectFrom() . ' WHERE a.OXPARENTID = ? AND a.OXSHOPID = ?' . self::ORDER, [$articleId, Db::shopId()]);
-        foreach ($variantRows as $variantRow) {
-            $variants[] = $this->map($variantRow);
-        }
+        $items = $this->mapAll(array_merge([$row], $variantRows));
 
         return [
-            'product' => $this->map($row),
-            'variants' => $variants,
+            'product' => $items[0],
+            'variants' => array_slice($items, 1),
         ];
     }
 
@@ -107,7 +99,7 @@ class ProductReader
      */
     public function storedValues(string $articleId)
     {
-        $sql = 'SELECT a.OXID AS oxid, a.OXTITLE AS oxtitle, a.OXSHORTDESC AS oxshortdesc, a.OXPRICE AS oxprice,'
+        $sql = 'SELECT ' . Db::select('a', ['OXID', 'OXPARENTID', 'OXTITLE', 'OXSHORTDESC', 'OXPRICE', 'OXSTOCKFLAG']) . ','
             . ' e.OXLONGDESC AS oxlongdesc, GREATEST(UNIX_TIMESTAMP(a.OXTIMESTAMP), COALESCE(UNIX_TIMESTAMP(e.OXTIMESTAMP), 0)) AS bs_changed'
             . ' FROM ' . Db::view('oxarticles') . ' a'
             . ' LEFT JOIN ' . Db::view('oxartextends') . ' e ON e.OXID = a.OXID'
@@ -117,14 +109,18 @@ class ProductReader
             return null;
         }
 
-        return [
-            'id' => (string) $row['oxid'],
+        $id = (string) $row['oxid'];
+        $listing = (new ListingReader())->forArticles([$id => (string) $row['oxparentid']]);
+
+        return array_merge([
+            'id' => $id,
             'title' => Format::text($row['oxtitle']),
             'short_description' => Format::text($row['oxshortdesc']),
             'long_description' => Format::text($row['oxlongdesc']),
             'price' => Format::money($row['oxprice']),
+            'stock_flag' => (int) $row['oxstockflag'],
             'updated_at' => Format::epochUtc($row['bs_changed']),
-        ];
+        ], $listing[$id]);
     }
 
     /**
@@ -147,7 +143,31 @@ class ProductReader
             . ' LEFT JOIN ' . Db::view('oxartextends') . ' e ON e.OXID = a.OXID';
     }
 
-    private function map(array $row): array
+    /**
+     * @param array[] $rows rows of selectFrom()
+     *
+     * @return array[] items in the same order
+     */
+    private function mapAll(array $rows): array
+    {
+        $parentIds = [];
+        foreach ($rows as $row) {
+            $parentIds[(string) $row['oxid']] = (string) $row['oxparentid'];
+        }
+        $listing = (new ListingReader())->forArticles($parentIds);
+
+        $items = [];
+        foreach ($rows as $row) {
+            $items[] = $this->map($row, $listing[(string) $row['oxid']]);
+        }
+
+        return $items;
+    }
+
+    /**
+     * @param array $listing the item's keys from ListingReader
+     */
+    private function map(array $row, array $listing): array
     {
         $id = (string) $row['oxid'];
         $ownPrice = (float) $row['oxprice'];
@@ -170,7 +190,7 @@ class ProductReader
 
         $parentId = (string) $row['oxparentid'];
 
-        return [
+        return array_merge([
             'id' => $id,
             'parent_id' => $parentId === '' ? null : $parentId,
             'article_number' => Format::text($row['oxartnum']),
@@ -188,10 +208,11 @@ class ProductReader
             'variant_count' => (int) $row['oxvarcount'],
             'weight' => Format::quantity($row['oxweight']),
             'active' => Format::flag($row['oxactive']),
+            'configurable' => Format::flag($row['oxisconfigurable']),
             'variant_name' => Format::text($row['oxvarname']),
             'variant_selection' => Format::text($row['oxvarselect']),
             'images' => $images,
             'updated_at' => Format::epochUtc($row['bs_changed']),
-        ];
+        ], $listing);
     }
 }

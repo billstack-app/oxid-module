@@ -144,17 +144,19 @@ jobs:
           }
           seed setup
           for scenario in plain_gross net_mode three_vat_rates voucher discount shipping_payment_cost gift_wrapping \
-            line_cancelled line_cancelled_model_only order_cancelled variant prepayment_unpaid payment_aborted delivery_address; do
+            line_cancelled line_cancelled_model_only order_cancelled variant prepayment_unpaid payment_aborted delivery_address \
+            personalization personalization_corrupt; do
             seed scenario "$scenario"
           done
           echo "order mails written by the checkout: $(ls -1 "$BUILD_DIR/mail/cli" | wc -l)"
 
-      - name: Start PHP's built-in web server on source/
+      - name: Start PHP's built-in web server on source/ (router.php replaces the SEO rewrite rule)
         run: |
           mkdir -p "$BUILD_DIR/mail/web"
           nohup php -S 127.0.0.1:8080 -t "$SHOP_DIR/source" \
             -d sendmail_path="$MODULE_DIR/tests/ci/sendmail-stub.sh $BUILD_DIR/mail/web" \
             -d display_errors=0 -d log_errors=1 -d error_log="$BUILD_DIR/php-server-errors.log" \
+            "$MODULE_DIR/tests/ci/router.php" \
             > "$BUILD_DIR/php-server.log" 2>&1 &
           for attempt in $(seq 1 30); do
             code="$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8080/index.php?cl=billstack_api&fnc=ping&skipSession=1' || true)"

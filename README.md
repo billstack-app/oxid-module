@@ -2,11 +2,12 @@
 
 Dieses Modul verbindet einen OXID eShop 6 mit Billstack. Es stellt im Shop eine Schnittstelle bereit, über die Billstack
 
-- neue und geänderte Bestellungen abholt,
+- neue und geänderte Bestellungen abholt, samt der Personalisierung je Position (zum Beispiel dem Namen auf einer Tasse),
 - den Versand mit Sendungsnummer zurückmeldet (auf Wunsch mit der Versandmail des Shops, je Bestellung genau einmal),
 - Bestände von Artikeln und Varianten setzt,
-- Artikel und Varianten liest, alle seitenweise oder einen einzelnen mit seinen Varianten (Texte, Preis, Steuersatz, Bestand, EAN, Bilder),
-- Titel, Kurztext, Langtext und Preis bestehender Artikel ändert.
+- Artikel und Varianten liest, alle seitenweise oder einen einzelnen mit seinen Varianten (Texte, Preis, Steuersatz, Bestand, Lieferstatus, EAN, Bilder, Kategorien, SEO-Angaben, „personalisierbar“),
+- die Kategorien des Shops liest,
+- Titel, Kurztext, Langtext, Preis, Lieferstatus, Kategorien, SEO-URL, Keywords und Meta-Beschreibung bestehender Artikel ändert. Eine geänderte SEO-URL leitet der Shop von der alten Adresse weiter, wie nach einer Änderung im OXID-Admin.
 
 Neue Artikel legen Sie weiter im OXID-Admin an. Das Modul ruft selbst keine fremden Adressen auf und sendet keine Nutzungsdaten. Es antwortet nur auf Anfragen, die den Schlüssel aus den Moduleinstellungen mitschicken.
 
@@ -110,7 +111,7 @@ https://<shop>/index.php?cl=billstack_api&fnc=<action>&skipSession=1
 | 404 | `unknown_action` | `fnc` is not one of the actions below |
 | 404 | `order_not_found`, `product_not_found` | id does not exist in this shop |
 | 405 | `method_not_allowed` | wrong HTTP method; body has `allowed`, header `Allow` |
-| 422 | see each action | validation failure; some errors carry extra keys (`max`, `max_length`, `fields`, `trans_status`) |
+| 422 | see each action | validation failure; some errors carry extra keys (`max`, `max_length`, `fields`, `trans_status`, `categories`) |
 | 500 | `internal_error` | unexpected failure; details go to the shop log only |
 
 Common 422 codes: `invalid_json`, `body_too_large`, `unknown_field` (with `fields`), `invalid_limit` (with `max`), `invalid_cursor`, `invalid_since`, `invalid_id`.
@@ -209,6 +210,9 @@ Line object:
 | `wrap_id` | `OXWRAPID` |
 | `is_bundle` | `OXISBUNDLE` |
 | `cancelled` | `OXSTORNO` |
+| `personalization` | since 1.2.0: `OXPERSPARAM`, what the buyer typed on the article page |
+
+`personalization` is a list of `{"key": string, "value": string}` in the stored order, `[]` when there is none. OXID's own templates use the key `details`; other keys come from the shop's template or modules. OXID stores the PHP-serialised, HTML-encoded form; keys and values are delivered decoded (a line break as line break). Nested and empty values are left out, an unreadable value gives `[]`.
 
 Notes on OXID's data model: all amounts are doubles; delivery, payment, wrapping and gift card costs are stored gross with a VAT rate column; the header has only two VAT slots; vouchers and basket discounts exist only on the header, line amounts stay undiscounted.
 
@@ -279,9 +283,21 @@ Parameters: `cursor`, `since`, `limit`. Answer: `{"products": [<product>...], "n
 | `variant_stock`, `variant_count` | `OXVARSTOCK`, `OXVARCOUNT` on parents |
 | `weight` | `OXWEIGHT` in kg |
 | `active` | `OXACTIVE` |
+| `configurable` | bool, since 1.2.0: `OXISCONFIGURABLE` ("can be customised"), the own value of the row; OXID does not pass it on to variants |
 | `variant_name`, `variant_selection` | `OXVARNAME` (parent), `OXVARSELECT` (variant) |
 | `images` | absolute URLs of the master pictures 1 to 12 that exist |
 | `updated_at` | change time used for paging |
+| `categories` | since 1.2.0: list of `{"id", "title"}`, the main category first; `title` is the path in the default language (`Tassen > Kinder`) |
+| `main_category_id` | string\|null, since 1.2.0: the category with the lowest `OXTIME` |
+| `seo_url` | string\|null, since 1.2.0: path relative to the shop as OXID stores it (`Tassen/Kinder/Namenstasse.html`) |
+| `seo_keywords`, `seo_description` | string, since 1.2.0: keywords and meta description, decoded; `""` when not set |
+
+Notes on the keys of 1.2.0:
+
+- `categories` and `main_category_id` are the own assignments of the row. Variants normally have none; the shop shows them in the categories of the parent.
+- OXID keeps one SEO URL per article and category. `seo_url` is the one the shop links the article with: below its main category, for a variant below the main category of its parent, and the one without category when there is none.
+- `seo_url` is `null` while the shop has no current URL: it generates one the first time it links the article. That is also the case after a change of the title or the categories in the OXID admin, which marks the generated URLs as expired; a URL that was fixed by hand (or by `product_update`) stays. Reading never generates a URL.
+- A change of only categories or SEO data moves neither `updated_at` nor the paging position, because OXID does not touch `OXTIMESTAMP` of the article. `product` always reads the current state.
 
 ### `product` (GET)
 
@@ -296,11 +312,36 @@ Errors: 422 `invalid_id` (missing or malformed `id`), 404 `product_not_found`, 4
 
 ### `product_update` (POST)
 
-JSON body: `id` (required) and at least one of `title` (max 255 characters), `short_description` (max 255 characters), `long_description` (max 65535 bytes, HTML allowed), `price` (string or number, at most two decimals, not negative, in the shop's entry mode). Only existing articles can be changed; new articles are created in the OXID admin.
+JSON body: `id` (required) and at least one of the fields below. A field that is not sent stays as it is. Only existing articles can be changed; new articles are created in the OXID admin.
 
-The article is saved through the OXID article model in the default language. Answer: `{"product": {"id", "title", "short_description", "long_description", "price", "updated_at"}}` with the values as stored after the save, for the caller to compare.
+| key | type | meaning |
+|---|---|---|
+| `title`, `short_description` | string | max 255 characters each |
+| `long_description` | string | max 65535 bytes, HTML allowed |
+| `price` | string\|number | at most two decimals, not negative, in the shop's entry mode |
+| `stock_flag` | int | since 1.2.0: 1 to 4, see `products` |
+| `categories` | string[] | since 1.2.0: the complete list of category ids, in any order; `[]` removes the article from every category |
+| `seo_url` | string | since 1.2.0: path relative to the shop, max 2000 characters, not empty, without `://`, `?` and `#` |
+| `seo_keywords`, `seo_description` | string | since 1.2.0: plain text, max 10000 characters each; `""` clears the text |
 
-422 codes: `invalid_id`, `no_fields`, `invalid_title`, `title_too_long`, `invalid_short_description`, `short_description_too_long`, `invalid_long_description`, `long_description_too_long`, `invalid_price`. 404: `product_not_found`.
+The article is saved through the OXID article model in the default language. Everything in one call is stored together or not at all. Answer: `{"product": {"id", "title", "short_description", "long_description", "price", "stock_flag", "updated_at", "categories", "main_category_id", "seo_url", "seo_keywords", "seo_description"}}` with the values as stored after the save, for the caller to compare (`price` is the own price of the article; the keys from `stock_flag` on, except `updated_at`, since 1.2.0).
+
+Categories: assignments that stay are not touched, so the main category stays, whatever the order of the list. When it is removed, the oldest remaining assignment becomes the main category; when none remains, the first id of the list. As in the OXID admin, the change marks the SEO URLs of the article as expired. For a variant its own assignments are changed, the shop shows it in the categories of its parent.
+
+SEO URL: stored the way the OXID admin does, for the main category (after a change of `categories` in the same call, for the new one) and as fixed, so the shop does not generate it again. The shop answers the previous URL with a 301 to the new one; only the URL below a former main category stays valid beside the new one, as after the same change in the admin. A different value in the answer is not an error: OXID replaces umlauts and characters it does not allow, adds `.html`, and adds a suffix when another page has the URL already; slashes at both ends are dropped. The stored URL sent again changes nothing. Keywords and description alone leave the URL alone. OXID removes HTML tags from both texts.
+
+422 codes: `invalid_id`, `no_fields`, `invalid_title`, `title_too_long`, `invalid_short_description`, `short_description_too_long`, `invalid_long_description`, `long_description_too_long`, `invalid_price`, `invalid_stock_flag`, `invalid_categories`, `category_not_found` (with `categories`, the unknown ids; nothing is stored), `invalid_seo_url`, `seo_url_too_long`, `invalid_seo_keywords`, `seo_keywords_too_long`, `invalid_seo_description`, `seo_description_too_long` (the `_too_long` codes with `max_length`). 404: `product_not_found`.
+
+A module before 1.2.0 refuses the new keys with `unknown_field`; callers send them only to a module whose `ping` reports `module_version` 1.2.0 or newer.
+
+### `categories` (GET)
+
+Since 1.2.0. No parameters, no paging. Answer: `{"categories": [{"id": string, "title": string, "active": bool}, ...]}`, ordered by `title`, the path as in `products`.
+
+- Every category of the shop an article can be assigned to, active and inactive. `active` is the own flag of the category; a category below an inactive one is not visible in the shop either.
+- Price categories are left out, as in the category selection of the OXID admin: their articles follow from the price.
+
+A module before 1.2.0 answers 404 `unknown_action`.
 
 ## Development
 

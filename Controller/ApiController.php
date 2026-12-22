@@ -9,6 +9,7 @@ namespace Billstack\OxidModule\Controller;
 use Billstack\OxidModule\Core\ApiException;
 use Billstack\OxidModule\Core\Http;
 use Billstack\OxidModule\Core\Settings;
+use Billstack\OxidModule\Service\CategoriesAction;
 use Billstack\OxidModule\Service\OrderAction;
 use Billstack\OxidModule\Service\OrdersAction;
 use Billstack\OxidModule\Service\PingAction;
@@ -40,6 +41,7 @@ class ApiController extends \OxidEsales\Eshop\Application\Controller\FrontendCon
         'products' => ['GET', ProductsAction::class],
         'product' => ['GET', ProductAction::class],
         'product_update' => ['POST', ProductUpdateAction::class],
+        'categories' => ['GET', CategoriesAction::class],
     ];
 
     public function init()

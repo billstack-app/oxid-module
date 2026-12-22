@@ -149,6 +149,17 @@ final class Format
     }
 
     /**
+     * Text OXID stores HTML-encoded (SEO texts, personalisation), decoded exactly once: the
+     * inverse of htmlspecialchars() and of Request::checkParamSpecialChars().
+     *
+     * @param mixed $value
+     */
+    public static function decoded($value): string
+    {
+        return html_entity_decode(self::text($value), ENT_QUOTES | ENT_HTML401, 'UTF-8');
+    }
+
+    /**
      * @param mixed $value
      */
     public static function flag($value): bool

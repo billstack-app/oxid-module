@@ -4,7 +4,7 @@
  * CI only: seeds the contract-run shop through OXID's own models and checkout logic.
  *
  * Usage:
- *   php seed.php <shop-dir> <state-dir> setup            articles, variants, buyer, voucher series
+ *   php seed.php <shop-dir> <state-dir> setup            articles, variants, categories, SEO data, buyer, vouchers
  *   php seed.php <shop-dir> <state-dir> scenario <name>  one order per process (fresh registry caches)
  *   php seed.php <shop-dir> <state-dir> api-key          prints the module's API key
  *
@@ -34,6 +34,13 @@ const BS_ART_00 = 'bsseedart00';
 const BS_VAR_PARENT = 'bsseedvarparent';
 const BS_VAR_S = 'bsseedvars';
 const BS_VAR_M = 'bsseedvarm';
+const BS_ART_CUP = 'bsseedcup';
+const BS_ART_PLAIN = 'bsseedplain';
+const BS_CAT_CUPS = 'bsseedcatcups';
+const BS_CAT_KIDS = 'bsseedcatkids';
+const BS_CAT_GIFTS = 'bsseedcatgifts';
+const BS_CAT_ARCHIVE = 'bsseedcatarchive';
+const BS_CAT_PRICE = 'bsseedcatprice';
 const BS_VOUCHER_SERIES = 'bsseedvoucherseries5';
 const BS_DISCOUNT_ID = 'bsseeddiscount10';
 const BS_DELIVERY_SET = 'oxidstandard';
@@ -132,6 +139,108 @@ function bs_save_article($id, array $values, $longDescription)
     $article->save();
 }
 
+function bs_save_category($id, $parentId, $title, $active, $priceTo = 0)
+{
+    $category = oxNew(\OxidEsales\Eshop\Application\Model\Category::class);
+    if (!$category->load($id)) {
+        $category->setId($id);
+    }
+    $category->oxcategories__oxparentid = bs_field($parentId);
+    $category->oxcategories__oxshopid = bs_field(1);
+    $category->oxcategories__oxtitle = bs_field($title);
+    $category->oxcategories__oxactive = bs_field($active);
+    $category->oxcategories__oxpriceto = bs_field($priceTo);
+    $category->save();
+}
+
+/**
+ * One row of oxobject2category, as Admin\ArticleExtendAjax::addCat() writes it.
+ */
+function bs_assign_category($articleId, $categoryId, $time)
+{
+    $assignment = oxNew(\OxidEsales\Eshop\Application\Model\Object2Category::class);
+    $assignment->setId(md5($articleId . $categoryId . '1'));
+    $assignment->setProductId($articleId);
+    $assignment->setCategoryId($categoryId);
+    $assignment->oxobject2category__oxtime = bs_field($time);
+    $assignment->save();
+}
+
+/**
+ * Has the shop generate the article's URL, as the first page view does.
+ */
+function bs_generate_seo_url($articleId)
+{
+    $article = oxNew(\OxidEsales\Eshop\Application\Model\Article::class);
+    if (!$article->load($articleId)) {
+        throw new RuntimeException('article missing: ' . $articleId);
+    }
+
+    return \OxidEsales\Eshop\Core\Registry::get(\OxidEsales\Eshop\Application\Model\SeoEncoderArticle::class)->getArticleMainUri($article, 0);
+}
+
+/**
+ * Categories, a customisable article with SEO data, and an article without either.
+ */
+function bs_setup_listing(array $base)
+{
+    // The web server must not find URLs of this process in the SEO file cache.
+    \OxidEsales\Eshop\Core\Registry::getConfig()->setConfigParam('blEnableSeoCache', false);
+
+    bs_save_category(BS_CAT_CUPS, 'oxrootid', 'Billstack Tassen & Becher', 1);
+    bs_save_category(BS_CAT_KIDS, BS_CAT_CUPS, 'Für Kinder', 1);
+    bs_save_category(BS_CAT_GIFTS, 'oxrootid', 'Billstack Geschenke', 1);
+    bs_save_category(BS_CAT_ARCHIVE, 'oxrootid', 'Billstack Archiv', 0);
+    bs_save_category(BS_CAT_PRICE, 'oxrootid', 'Billstack bis 1 Euro', 1, 1);
+
+    bs_save_article(BS_ART_CUP, $base + [
+        'oxartnum' => 'BS-SEED-CUP', 'oxean' => '', 'oxtitle' => 'Billstack Namenstasse',
+        'oxshortdesc' => 'Seed article, customisable', 'oxprice' => 14.90, 'oxvat' => null,
+        'oxstock' => 25, 'oxweight' => 0.4, 'oxisconfigurable' => 1,
+    ], '<p>Tasse mit Namen</p>');
+    bs_save_article(BS_ART_PLAIN, $base + [
+        'oxartnum' => 'BS-SEED-PLAIN', 'oxean' => '', 'oxtitle' => 'Billstack ohne Kategorie',
+        'oxshortdesc' => 'Seed article without category and SEO data', 'oxprice' => 1.00, 'oxvat' => null,
+        'oxstock' => 5, 'oxweight' => 0,
+    ], '');
+
+    bs_assign_category(BS_ART_CUP, BS_CAT_KIDS, 0);
+    bs_assign_category(BS_ART_CUP, BS_CAT_GIFTS, time() - 1000);
+    bs_assign_category(BS_VAR_PARENT, BS_CAT_GIFTS, 0);
+
+    $urls = [];
+    foreach (['cup' => BS_ART_CUP, 'art07' => BS_ART_07, 'var_parent' => BS_VAR_PARENT, 'var_s' => BS_VAR_S] as $name => $articleId) {
+        $urls[$name] = bs_generate_seo_url($articleId);
+    }
+
+    // Keywords and description through OXID's own encoder, so the table holds what a shop holds.
+    $texts = ['keywords' => 'Tasse, Größe & Farbe, "Kinder"', 'description' => 'Für Groß & Klein: eine Tasse mit "Namen" und Oma\'s Gruß'];
+    $article = oxNew(\OxidEsales\Eshop\Application\Model\Article::class);
+    $article->load(BS_ART_CUP);
+    \OxidEsales\Eshop\Core\Registry::get(\OxidEsales\Eshop\Application\Model\SeoEncoderArticle::class)->addSeoEntry(
+        BS_ART_CUP,
+        1,
+        0,
+        \OxidEsales\Eshop\Core\Registry::getUtilsUrl()->appendUrl($article->getBaseStdLink(0, true, false), ['cnid' => BS_CAT_KIDS]),
+        $urls['cup'],
+        'oxarticle',
+        0,
+        $texts['keywords'],
+        $texts['description'],
+        BS_CAT_KIDS,
+        true
+    );
+
+    return [
+        'categories' => [
+            'cups' => BS_CAT_CUPS, 'kids' => BS_CAT_KIDS, 'gifts' => BS_CAT_GIFTS,
+            'archive' => BS_CAT_ARCHIVE, 'price' => BS_CAT_PRICE,
+        ],
+        'seo_urls' => $urls,
+        'seo_texts' => $texts,
+    ];
+}
+
 function bs_setup($stateDir)
 {
     $base = [
@@ -159,6 +268,7 @@ function bs_setup($stateDir)
     bs_save_article(BS_VAR_PARENT, $base + [
         'oxartnum' => 'BS-SEED-VAR', 'oxtitle' => 'Billstack Seed Shirt', 'oxshortdesc' => 'Seed variant parent',
         'oxprice' => 11.00, 'oxvat' => null, 'oxstock' => 0, 'oxvarname' => 'Größe', 'oxweight' => 0.2,
+        'oxisconfigurable' => 1,
     ], '<p>Parent long description, inherited by the variants</p>');
     bs_save_article(BS_VAR_S, $base + [
         'oxparentid' => BS_VAR_PARENT, 'oxartnum' => 'BS-SEED-VAR-S', 'oxtitle' => '', 'oxshortdesc' => '',
@@ -168,6 +278,8 @@ function bs_setup($stateDir)
         'oxparentid' => BS_VAR_PARENT, 'oxartnum' => 'BS-SEED-VAR-M', 'oxtitle' => '', 'oxshortdesc' => '',
         'oxprice' => 12.50, 'oxvat' => null, 'oxstock' => 50, 'oxvarselect' => 'M', 'oxsort' => 2,
     ], '');
+
+    $listing = bs_setup_listing($base);
 
     $user = oxNew(\OxidEsales\Eshop\Application\Model\User::class);
     if (!$user->load(BS_USER_ID)) {
@@ -243,7 +355,9 @@ function bs_setup($stateDir)
         'articles' => [
             'art19' => BS_ART_19, 'art07' => BS_ART_07, 'art00' => BS_ART_00,
             'var_parent' => BS_VAR_PARENT, 'var_s' => BS_VAR_S, 'var_m' => BS_VAR_M,
+            'cup' => BS_ART_CUP, 'plain' => BS_ART_PLAIN,
         ],
+        'listing' => $listing,
         'user_id' => BS_USER_ID,
         'variant_rows_after_setup' => $stock,
         'config' => [
@@ -291,7 +405,13 @@ function bs_place_order(array $options)
     $basket = oxNew(\OxidEsales\Eshop\Application\Model\Basket::class);
     $basket->setBasketUser($user);
     foreach ($options['items'] as $item) {
-        $basketItem = $basket->addToBasket($item['id'], $item['amount']);
+        $params = null;
+        if (isset($item['params'])) {
+            // What BasketComponent::toBasket() passes on: the escaped request parameter "persparam".
+            $params = $item['params'];
+            $config->checkParamSpecialChars($params);
+        }
+        $basketItem = $basket->addToBasket($item['id'], $item['amount'], null, $params);
         if (!$basketItem) {
             throw new RuntimeException('addToBasket failed for ' . $item['id']);
         }
@@ -544,6 +664,46 @@ function bs_run_scenario($name, $stateDir)
                 'delivery_address' => true,
                 'items' => [['id' => BS_ART_19, 'amount' => 1]],
             ]);
+            break;
+
+        case 'personalization':
+            $items = [
+                ['id' => BS_ART_CUP, 'amount' => 1, 'params' => ['details' => 'Zoë & Jürgen "Größe" <3 \\ O\'Neil']],
+                ['id' => BS_ART_CUP, 'amount' => 2, 'params' => ['details' => "Max\nMustermann"]],
+                ['id' => BS_ART_07, 'amount' => 1, 'params' => ['details' => 'Lotte', 'Schrift & Farbe' => 'Grün', '2' => 'Zeile 2']],
+                ['id' => BS_ART_19, 'amount' => 1],
+            ];
+            $result = bs_place_order(['payment' => 'oxidpayadvance', 'items' => $items]);
+            $measurements['expected'] = [
+                [['key' => 'details', 'value' => 'Zoë & Jürgen "Größe" <3 \\ O\'Neil']],
+                [['key' => 'details', 'value' => "Max\nMustermann"]],
+                [['key' => 'details', 'value' => 'Lotte'], ['key' => 'Schrift & Farbe', 'value' => 'Grün'], ['key' => '2', 'value' => 'Zeile 2']],
+                [],
+            ];
+            $notes[] = 'Lines with OXPERSPARAM as the article page sends it (escaped request parameter): one key, a line break, several keys, none.';
+            break;
+
+        case 'personalization_corrupt':
+            $result = bs_place_order([
+                'payment' => 'oxidpayadvance',
+                'items' => [
+                    ['id' => BS_ART_CUP, 'amount' => 1, 'params' => ['details' => 'Kaputt']],
+                    ['id' => BS_ART_07, 'amount' => 1, 'params' => ['details' => 'Verschachtelt']],
+                ],
+            ]);
+            // Written past the models: a value cut off in the middle, and one with nested parts.
+            $values = [
+                BS_ART_CUP => 'a:1:{s:7:"details";s:20:"Kapu',
+                BS_ART_07 => serialize(['details' => 'Lotte', 'list' => ['a', 'b'], 'object' => new stdClass(), 'empty' => '', 'none' => null, 'number' => 7]),
+            ];
+            foreach ($values as $articleId => $value) {
+                bs_db()->execute('UPDATE oxorderarticles SET OXPERSPARAM = ? WHERE OXID = ?', [$value, bs_line_id($result['order_id'], $articleId)]);
+            }
+            $measurements['expected'] = [
+                [],
+                [['key' => 'details', 'value' => 'Lotte'], ['key' => 'number', 'value' => '7']],
+            ];
+            $notes[] = 'OXPERSPARAM overwritten in the table: one truncated value, one with nested, empty and numeric parts.';
             break;
 
         default:

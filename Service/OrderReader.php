@@ -36,7 +36,7 @@ class OrderReader
     const LINE_COLUMNS = [
         'OXID', 'OXORDERID', 'OXAMOUNT', 'OXARTID', 'OXARTNUM', 'OXTITLE', 'OXSHORTDESC', 'OXSELVARIANT',
         'OXNETPRICE', 'OXBRUTPRICE', 'OXVATPRICE', 'OXVAT', 'OXPRICE', 'OXBPRICE', 'OXNPRICE',
-        'OXWRAPID', 'OXSTORNO', 'OXISBUNDLE',
+        'OXWRAPID', 'OXSTORNO', 'OXISBUNDLE', 'OXPERSPARAM',
     ];
 
     /** @var string[] */
@@ -275,6 +275,7 @@ class OrderReader
                 'wrap_id' => Format::text($row['oxwrapid']),
                 'is_bundle' => Format::flag($row['oxisbundle']),
                 'cancelled' => Format::flag($row['oxstorno']),
+                'personalization' => Personalization::entries($row['oxpersparam']),
             ];
         }
 

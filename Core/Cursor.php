@@ -10,7 +10,8 @@ namespace Billstack\OxidModule\Core;
  * Opaque paging position: the change time in Unix seconds plus the row OXID.
  *
  * The time comes from UNIX_TIMESTAMP() on the TIMESTAMP column, so neither the caller nor
- * the module does any time zone arithmetic while paging.
+ * the module does any time zone arithmetic while paging. Only orders whose TIMESTAMP the shop
+ * has emptied take their time from the DATETIME columns, see OrderReader::changeTime().
  */
 final class Cursor
 {

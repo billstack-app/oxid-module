@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.1
+
+- `orders` and `order`: an order whose `OXTIMESTAMP` the shop has reset to `0000-00-00 00:00:00` is no longer missed. Its change time and `updated_at` are now the latest of `OXORDERDATE`, `OXPAID` and `OXSENDDATE`; before, it stayed behind every cursor. Orders with a filled `OXTIMESTAMP` are unchanged.
+- Contract version stays 1. `ping` reports `module_version` 1.2.1.
+
 ## 1.2.0
 
 - `orders` and `order`: lines carry `personalization`, the decoded `OXPERSPARAM` as a list of `{key, value}`. An unreadable value gives an empty list.

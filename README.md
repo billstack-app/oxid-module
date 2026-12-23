@@ -123,9 +123,10 @@ Common 422 codes: `invalid_json`, `body_too_large`, `unknown_field` (with `field
 - First call without `cursor`. Optional `since` (Unix seconds) starts at that change time instead of the beginning; it is ignored when `cursor` is given.
 - `limit`: 1 to 100, default 100.
 - The answer carries `next_cursor` and `has_more`. Send `next_cursor` back unchanged. When a page is empty, `next_cursor` is the cursor that was sent (or `null` on a first call without `since`).
-- Order: change time ascending, then OXID. The change time comes from `UNIX_TIMESTAMP(OXTIMESTAMP)`, so there is no time zone arithmetic while paging.
+- Order: change time ascending, then OXID. The change time comes from `UNIX_TIMESTAMP(OXTIMESTAMP)`, so there is no time zone arithmetic while paging (exception: orders with an empty `OXTIMESTAMP`, below).
 - Rows changed during the current second are held back until the next call, so a row changed in the same second as the last delivered row cannot slip behind the cursor. A row that changes again later shows up again; callers must be idempotent.
 - `orders`: change time is `oxorder.OXTIMESTAMP`. `products`: the later of `oxarticles.OXTIMESTAMP` and `oxartextends.OXTIMESTAMP` (a long-text change counts).
+- Orders with an empty `OXTIMESTAMP` (`0000-00-00 00:00:00`; some shops reset it after the checkout), since 1.2.1: change time is the latest of `OXORDERDATE`, `OXPAID` and `OXSENDDATE`, converted from the shop's PHP time zone. A payment or send date in the future is left out. Limit: a change that sets none of these dates, such as a cancellation or a second tracking code, does not show up in `orders`; `order` always reads the current state.
 
 ## Actions
 
@@ -165,7 +166,7 @@ Parameter: `id` (OXID of the order). Answer: `{"order": <order>}`.
 | `order_number` | `OXORDERNR` (int; `0` while unfinished) |
 | `shop_id`, `user_id`, `language` | `OXSHOPID`, `OXUSERID`, `OXLANG` |
 | `order_date` | `OXORDERDATE` |
-| `updated_at` | `OXTIMESTAMP` |
+| `updated_at` | `OXTIMESTAMP`; since 1.2.1, when that is empty: the latest of `OXORDERDATE`, `OXPAID` and `OXSENDDATE` (see [Paging](#paging)) |
 | `trans_status` | `OXTRANSSTATUS` (`OK`, `NOT_FINISHED`, ...) |
 | `cancelled` | `OXSTORNO` |
 | `folder` | `OXFOLDER` |

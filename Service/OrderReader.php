@@ -46,7 +46,7 @@ class OrderReader
     private $deliveryNames = [];
 
     /**
-     * Orders whose OXTIMESTAMP lies after the cursor, oldest change first.
+     * Orders whose change time (see changeTime()) lies after the cursor, oldest change first.
      *
      * Rows changed during the current second are left for the next call, so a row updated
      * later in the same second as the last delivered row can never fall behind the cursor.
@@ -55,7 +55,7 @@ class OrderReader
      */
     public function changedSince(Cursor $cursor, int $limit, bool $cursorGiven): array
     {
-        $ts = 'UNIX_TIMESTAMP(o.OXTIMESTAMP)';
+        $ts = self::changeTime();
         $sql = 'SELECT ' . Db::select('o', self::HEADER_COLUMNS) . ', ' . $ts . ' AS bs_changed,'
             . ' bc.OXISOALPHA2 AS bs_bill_iso2, dc.OXISOALPHA2 AS bs_del_iso2'
             . ' FROM oxorder o'
@@ -91,7 +91,7 @@ class OrderReader
      */
     public function findOne(string $orderId)
     {
-        $sql = 'SELECT ' . Db::select('o', self::HEADER_COLUMNS) . ', UNIX_TIMESTAMP(o.OXTIMESTAMP) AS bs_changed,'
+        $sql = 'SELECT ' . Db::select('o', self::HEADER_COLUMNS) . ', ' . self::changeTime() . ' AS bs_changed,'
             . ' bc.OXISOALPHA2 AS bs_bill_iso2, dc.OXISOALPHA2 AS bs_del_iso2'
             . ' FROM oxorder o'
             . ' LEFT JOIN oxcountry bc ON bc.OXID = o.OXBILLCOUNTRYID'
@@ -104,6 +104,52 @@ class OrderReader
         $orders = $this->hydrate([$row]);
 
         return $orders[0];
+    }
+
+    /**
+     * SQL for the change time of an order (alias o) in whole Unix seconds.
+     *
+     * OXTIMESTAMP whenever it is filled. Some shops reset it to 0000-00-00 after the checkout,
+     * which would keep the order behind every cursor; then the latest of order, payment and send
+     * date counts. An empty date counts as 0, and so does a payment or send date in the future:
+     * a typing error there would hold the order back until that day.
+     */
+    private static function changeTime(): string
+    {
+        $changed = self::seconds('OXTIMESTAMP');
+        $ordered = self::localSeconds('OXORDERDATE');
+        $paid = self::localSeconds('OXPAID');
+        $sent = self::localSeconds('OXSENDDATE');
+
+        return 'IF(' . $changed . ' > 0, ' . $changed . ', GREATEST(0, ' . $ordered
+            . ', IF(' . $paid . ' <= UNIX_TIMESTAMP(), ' . $paid . ', 0)'
+            . ', IF(' . $sent . ' <= UNIX_TIMESTAMP(), ' . $sent . ', 0)))';
+    }
+
+    /**
+     * A DATETIME column in Unix seconds, 0 when it is empty.
+     *
+     * OXID writes these columns with date() in PHP's time zone, UNIX_TIMESTAMP() reads them in
+     * the time zone of the MySQL session. The difference between the two current offsets corrects
+     * that; it is 0 when both run in the same zone. In the contract run they differ: PHP is in
+     * Europe/Berlin, the MySQL container in UTC. With different zones a date from the other side
+     * of a daylight saving change comes out one hour off.
+     */
+    private static function localSeconds(string $column): string
+    {
+        $seconds = self::seconds($column);
+
+        return 'IF(' . $seconds . ' > 0, ' . $seconds
+            . ' + TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), NOW()) - (' . (int) date('Z') . '), 0)';
+    }
+
+    /**
+     * UNIX_TIMESTAMP() as a signed integer: the cursor compares for equality, and the time zone
+     * correction must not underflow an unsigned value.
+     */
+    private static function seconds(string $column): string
+    {
+        return 'CAST(UNIX_TIMESTAMP(o.' . $column . ') AS SIGNED)';
     }
 
     /**

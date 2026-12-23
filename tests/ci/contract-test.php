@@ -228,6 +228,105 @@ bs_expect_error($response, 422, 'invalid_limit', 'orders with limit 0');
 $response = bs_request($bs, 'GET', 'orders', ['since' => (string) (time() + 3600)]);
 bs_check($response['status'] === 200 && $response['json']['orders'] === [], 'orders since a future time is empty');
 
+// ---------------------------------------------------------------- orders: empty OXTIMESTAMP
+// Some shops reset oxorder.OXTIMESTAMP after the checkout; the stored dates count then. Works on
+// the seeded rows and puts them back, so the fixtures above and below stay the same.
+$emptyIds = [];
+foreach (['discount', 'net_mode', 'plain_gross', 'voucher'] as $name) {
+    if (isset($scenarios[$name])) {
+        $emptyIds[] = $scenarios[$name]['order_id'];
+    }
+}
+if (count($emptyIds) === 4) {
+    $sqlMode = bs_db_value($pdo, 'SELECT @@SESSION.sql_mode', []);
+    $pdo->exec("SET SESSION sql_mode = ''");
+    $rowsBefore = bs_order_rows($pdo, $emptyIds);
+
+    // Whole days back, older than the other seeded orders, on a day with today's UTC offset: the
+    // module corrects the difference between PHP's and MySQL's zone with the offset of the moment.
+    $ordered = time() - 7200;
+    do {
+        $ordered -= 86400;
+    } while (date('Z', $ordered) !== date('Z') || date('Z', $ordered + 7200) !== date('Z'));
+    $later = $ordered + 600;
+    $latest = $ordered + 1200;
+    $future = time() + 2 * 86400;
+    $since = (string) ($ordered - 1);
+    $id = $emptyIds[0];
+
+    bs_set_order_times($pdo, $id, null, $ordered, null, null);
+    $response = bs_request($bs, 'GET', 'orders', ['since' => $since]);
+    $listed = bs_listed_orders($response, $id);
+    bs_check($response['status'] === 200 && count($listed) === 1, 'an order with an empty OXTIMESTAMP is listed exactly once (got ' . count($listed) . ')');
+    bs_check(count($listed) === 1 && $listed[0]['updated_at'] === bs_utc($ordered) && $listed[0]['order_date'] === bs_utc($ordered), 'without OXTIMESTAMP updated_at is the order date');
+    bs_check(count($listed) === 1 && bs_get_order($bs, $id) === $listed[0], 'order and orders agree on an order with an empty OXTIMESTAMP');
+    $response = bs_request($bs, 'GET', 'orders', ['since' => $since, 'limit' => '1']);
+    bs_fixture($bs, 'orders/empty-timestamp.json', $response);
+    bs_check(count(bs_listed_orders($response, $id)) === 1, 'the order with an empty OXTIMESTAMP sorts by its order date');
+    $afterOrdered = (string) $response['json']['next_cursor'];
+    $response = bs_request($bs, 'GET', 'orders', ['cursor' => $afterOrdered]);
+    bs_check($response['status'] === 200 && bs_listed_orders($response, $id) === [], 'a cursor after the order does not list it again');
+
+    bs_set_order_times($pdo, $id, null, $ordered, null, $later);
+    $response = bs_request($bs, 'GET', 'orders', ['cursor' => $afterOrdered, 'limit' => '1']);
+    $listed = bs_listed_orders($response, $id);
+    bs_check(count($listed) === 1 && $listed[0]['updated_at'] === bs_utc($later) && $listed[0]['shipped_at'] === bs_utc($later), 'without OXTIMESTAMP a send date lists the order again, updated_at is shipped_at');
+    $afterSent = (string) $response['json']['next_cursor'];
+    $response = bs_request($bs, 'GET', 'orders', ['cursor' => $afterSent]);
+    bs_check($response['status'] === 200 && bs_listed_orders($response, $id) === [], 'a cursor after the send date does not list it again');
+
+    bs_set_order_times($pdo, $id, null, $ordered, $latest, $later);
+    $response = bs_request($bs, 'GET', 'orders', ['cursor' => $afterSent, 'limit' => '1']);
+    $listed = bs_listed_orders($response, $id);
+    bs_check(count($listed) === 1 && $listed[0]['updated_at'] === bs_utc($latest) && $listed[0]['paid_at'] === bs_utc($latest), 'without OXTIMESTAMP a payment date lists the order again, updated_at is paid_at');
+
+    bs_set_order_times($pdo, $id, null, $ordered, $future, $later);
+    $listed = bs_listed_orders(bs_request($bs, 'GET', 'orders', ['since' => $since]), $id);
+    bs_check(count($listed) === 1 && $listed[0]['paid_at'] === bs_utc($future) && $listed[0]['updated_at'] === bs_utc($later), 'a payment date in the future does not hide the order, updated_at is the send date');
+    bs_set_order_times($pdo, $id, null, $ordered, $future, $future);
+    $listed = bs_listed_orders(bs_request($bs, 'GET', 'orders', ['since' => $since]), $id);
+    bs_check(count($listed) === 1 && $listed[0]['updated_at'] === bs_utc($ordered), 'payment and send date in the future leave the order date as updated_at');
+
+    // The two orders with the same date are split by the page border.
+    $sameDate = [$emptyIds[1], $emptyIds[2]];
+    sort($sameDate, SORT_STRING);
+    bs_set_order_times($pdo, $emptyIds[0], null, $ordered, null, null);
+    bs_set_order_times($pdo, $sameDate[0], null, $ordered, null, $later);
+    bs_set_order_times($pdo, $sameDate[1], null, $later, null, null);
+    bs_set_order_times($pdo, $emptyIds[3], null, $latest, null, null);
+    $query = ['since' => $since, 'limit' => '2'];
+    $page = 0;
+    $listedIds = [];
+    do {
+        $page++;
+        $response = bs_request($bs, 'GET', 'orders', $query);
+        if ($response['status'] !== 200 || !is_array($response['json'])) {
+            bs_check(false, "orders with empty OXTIMESTAMP page $page answers 200");
+            break;
+        }
+        $listedIds = array_merge($listedIds, array_column($response['json']['orders'], 'id'));
+        $query = ['cursor' => $response['json']['next_cursor'], 'limit' => '2'];
+    } while ($response['json']['has_more'] && $page < 200);
+    bs_check(
+        array_values(array_intersect($listedIds, $emptyIds)) === [$emptyIds[0], $sameDate[0], $sameDate[1], $emptyIds[3]],
+        'paging with limit=2 lists four orders with an empty OXTIMESTAMP exactly once, by date and then OXID'
+    );
+    bs_check(count($listedIds) === count($seededIds) && array_diff(array_keys($seededIds), $listedIds) === [], 'paging over empty and filled OXTIMESTAMP lists every seeded order exactly once');
+
+    bs_set_order_times($pdo, $id, $ordered, $ordered - 600, null, $later);
+    $order = bs_get_order($bs, $id);
+    bs_check($order !== null && $order['shipped_at'] === bs_utc($later) && $order['updated_at'] === bs_utc($ordered), 'a filled OXTIMESTAMP stays updated_at, also with a later send date');
+    $response = bs_request($bs, 'GET', 'orders', ['since' => (string) ($ordered + 1)]);
+    bs_check($response['status'] === 200 && bs_listed_orders($response, $id) === [], 'a filled OXTIMESTAMP alone decides the place in the paging');
+
+    foreach ($rowsBefore as $row) {
+        $statement = $pdo->prepare('UPDATE oxorder SET OXTIMESTAMP = ?, OXORDERDATE = ?, OXPAID = ?, OXSENDDATE = ? WHERE OXID = ?');
+        $statement->execute([$row['OXTIMESTAMP'], $row['OXORDERDATE'], $row['OXPAID'], $row['OXSENDDATE'], $row['OXID']]);
+    }
+    bs_check(count($rowsBefore) === 4 && bs_order_rows($pdo, $emptyIds) === $rowsBefore, 'the order rows are back to their seeded state');
+    $pdo->prepare('SET SESSION sql_mode = ?')->execute([(string) $sqlMode]);
+}
+
 // ---------------------------------------------------------------- ship
 if (isset($scenarios['plain_gross'])) {
     $orderId = $scenarios['plain_gross']['order_id'];
@@ -983,6 +1082,53 @@ function bs_rows(PDO $pdo, $sql, array $params)
     $statement->execute($params);
 
     return $statement->fetchAll();
+}
+
+/**
+ * The orders of a list answer with this id.
+ *
+ * @return array[]
+ */
+function bs_listed_orders(array $response, $orderId)
+{
+    $orders = is_array($response['json']) && isset($response['json']['orders']) ? $response['json']['orders'] : [];
+
+    return array_values(array_filter($orders, function (array $order) use ($orderId) {
+        return $order['id'] === $orderId;
+    }));
+}
+
+/**
+ * Complete oxorder rows.
+ *
+ * @param string[] $orderIds
+ */
+function bs_order_rows(PDO $pdo, array $orderIds)
+{
+    $placeholders = implode(', ', array_fill(0, count($orderIds), '?'));
+
+    return bs_rows($pdo, 'SELECT * FROM oxorder WHERE OXID IN (' . $placeholders . ') ORDER BY OXID', $orderIds);
+}
+
+/**
+ * Sets the four times of an order, given in Unix seconds; null stores OXID's empty date. The
+ * DATETIME columns are written like OXID does, with date() in PHP's time zone. OXTIMESTAMP is
+ * always named, otherwise MySQL would set it to the current time.
+ */
+function bs_set_order_times(PDO $pdo, $orderId, $timestamp, $ordered, $paid, $sent)
+{
+    $dates = [];
+    foreach ([$ordered, $paid, $sent] as $time) {
+        $dates[] = $time === null ? '0000-00-00 00:00:00' : date('Y-m-d H:i:s', $time);
+    }
+    $sql = 'UPDATE oxorder SET OXTIMESTAMP = ' . ($timestamp === null ? "'0000-00-00 00:00:00'" : 'FROM_UNIXTIME(' . (int) $timestamp . ')')
+        . ', OXORDERDATE = ?, OXPAID = ?, OXSENDDATE = ? WHERE OXID = ?';
+    $pdo->prepare($sql)->execute(array_merge($dates, [$orderId]));
+}
+
+function bs_utc($time)
+{
+    return gmdate('Y-m-d\TH:i:s\Z', $time);
 }
 
 /**

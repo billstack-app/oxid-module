@@ -9,12 +9,15 @@
  * reported in the findings (and as warnings), they do not fail the run: they describe OXID.
  *
  * Environment: BS_BASE_URL, BS_API_KEY, BS_STATE_DIR, BS_FIXTURES_DIR, BS_FINDINGS_FILE,
- * BS_MAIL_DIR, BS_OXID_VERSION, BS_MODULE_DIR, DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASS.
+ * BS_MAIL_DIR, BS_OXID_VERSION, BS_MODULE_DIR, BS_SHOP_DIR, BS_MEDIA_DIR, BS_MEDIA_LOG, DB_HOST,
+ * DB_PORT, DB_NAME, DB_USER, DB_PASS.
  *
  * This file is part of billstack/oxid-module, licensed under GPL-3.0-only.
  */
 
 error_reporting(E_ALL);
+
+require __DIR__ . '/lib/picture-checks.php';
 
 $bs = [
     'base_url' => rtrim(bs_env('BS_BASE_URL'), '/'),
@@ -25,6 +28,9 @@ $bs = [
     'mail_dir' => rtrim(bs_env('BS_MAIL_DIR'), '/'),
     'oxid_version' => bs_env('BS_OXID_VERSION'),
     'module_dir' => rtrim(bs_env('BS_MODULE_DIR'), '/'),
+    'shop_dir' => rtrim(bs_env('BS_SHOP_DIR'), '/'),
+    'media_dir' => rtrim(bs_env('BS_MEDIA_DIR'), '/'),
+    'media_log' => bs_env('BS_MEDIA_LOG'),
 ];
 
 $GLOBALS['bs_failures'] = [];
@@ -68,6 +74,9 @@ $authCases = [
     ['GET', 'product', ['id' => 'x'], null],
     ['POST', 'product_update', [], ['id' => 'x']],
     ['GET', 'categories', [], null],
+    ['GET', 'product_pictures', ['id' => 'x'], null],
+    ['POST', 'picture_upload', [], ['url' => 'https://media.billstack.app/x.jpg', 'name' => 'x.jpg']],
+    ['POST', 'product_pictures_update', [], ['id' => 'x', 'expected' => [], 'files' => ['x.jpg']]],
     ['GET', 'does_not_exist', [], null],
 ];
 foreach ($authCases as $case) {
@@ -932,6 +941,9 @@ foreach ($invalid as $case) {
 }
 bs_check_only_changed($before, bs_listing_state($pdo, $cup), [], 'refused values');
 
+// ---------------------------------------------------------------- pictures
+bs_check_pictures($bs, $pdo, $setup);
+
 // ---------------------------------------------------------------- findings
 bs_write_findings($bs, $pdo, $setup, $scenarios, $moneyRows);
 
@@ -1167,7 +1179,7 @@ function bs_without_timestamps(array $state)
 /**
  * @param string[] $tables exactly the tables that may differ, OXTIMESTAMP included
  */
-function bs_check_only_changed(array $before, array $after, array $tables, $label)
+function bs_check_only_changed(array $before, array $after, array $tables, $label, $action = 'product_update')
 {
     $changed = [];
     foreach ($before as $table => $rows) {
@@ -1177,7 +1189,7 @@ function bs_check_only_changed(array $before, array $after, array $tables, $labe
     }
     bs_check(
         $changed === $tables,
-        "product_update, $label: changed " . ($tables === [] ? 'nothing' : 'only ' . implode(', ', $tables))
+        "$action, $label: changed " . ($tables === [] ? 'nothing' : 'only ' . implode(', ', $tables))
         . ($changed === $tables ? '' : ' (changed: ' . ($changed === [] ? 'nothing' : implode(', ', $changed)) . ')')
     );
 }
@@ -1270,7 +1282,7 @@ function bs_article_rows(PDO $pdo, array $ids)
  * _onChangeUpdateStock, _onChangeUpdateVarCount) and the four parent-dependent flags
  * (_assignParentDependFields, _updateParentDependFields).
  */
-function bs_check_written_columns(PDO $pdo, array $rowsBefore, $articleId, array $sentColumns, $label)
+function bs_check_written_columns(PDO $pdo, array $rowsBefore, $articleId, array $sentColumns, $label, $action = 'product_update')
 {
     $maintained = [
         'OXTIMESTAMP', 'OXVARMINPRICE', 'OXVARMAXPRICE', 'OXVARSTOCK', 'OXVARCOUNT',
@@ -1278,7 +1290,7 @@ function bs_check_written_columns(PDO $pdo, array $rowsBefore, $articleId, array
     ];
     $after = bs_article_rows($pdo, [$articleId]);
     if (!isset($rowsBefore[$articleId], $after[$articleId])) {
-        bs_check(false, "product_update $label: row $articleId found before and after");
+        bs_check(false, "$action $label: row $articleId found before and after");
 
         return;
     }
@@ -1290,9 +1302,9 @@ function bs_check_written_columns(PDO $pdo, array $rowsBefore, $articleId, array
     }
     $unexpected = array_values(array_diff($changed, $sentColumns, $maintained));
     $notWritten = array_values(array_diff($sentColumns, $changed));
-    bs_check($unexpected === [], "product_update $label: no column besides the sent ones changed" . ($unexpected ? ' (also changed: ' . implode(', ', $unexpected) . ')' : ''));
-    bs_check($notWritten === [], "product_update $label: every sent column changed" . ($notWritten ? ' (unchanged: ' . implode(', ', $notWritten) . ')' : ''));
-    $GLOBALS['bs_findings'][] = "**product_update, $label.** Changed oxarticles columns of $articleId: "
+    bs_check($unexpected === [], "$action $label: no column besides the sent ones changed" . ($unexpected ? ' (also changed: ' . implode(', ', $unexpected) . ')' : ''));
+    bs_check($notWritten === [], "$action $label: every sent column changed" . ($notWritten ? ' (unchanged: ' . implode(', ', $notWritten) . ')' : ''));
+    $GLOBALS['bs_findings'][] = "**$action, $label.** Changed oxarticles columns of $articleId: "
         . ($changed === [] ? 'none' : '`' . implode('`, `', $changed) . '`') . '.';
 }
 

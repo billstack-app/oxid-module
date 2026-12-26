@@ -12,6 +12,9 @@
     "require": {
         "php": ">=7.1"
     },
+    "suggest": {
+        "ext-curl": "Needed to take over pictures from Billstack (action picture_upload); everything else works without it."
+    },
     "autoload": {
         "psr-4": {
             "Billstack\\OxidModule\\": "../../../source/modules/billstack/connector"

@@ -7,9 +7,10 @@ Dieses Modul verbindet einen OXID eShop 6 mit Billstack. Es stellt im Shop eine 
 - Bestände von Artikeln und Varianten setzt,
 - Artikel und Varianten liest, alle seitenweise oder einen einzelnen mit seinen Varianten (Texte, Preis, Steuersatz, Bestand, Lieferstatus, EAN, Bilder, Kategorien, SEO-Angaben, „personalisierbar“),
 - die Kategorien des Shops liest,
-- Titel, Kurztext, Langtext, Preis, Lieferstatus, Kategorien, SEO-URL, Keywords und Meta-Beschreibung bestehender Artikel ändert. Eine geänderte SEO-URL leitet der Shop von der alten Adresse weiter, wie nach einer Änderung im OXID-Admin.
+- Titel, Kurztext, Langtext, Preis, Lieferstatus, Kategorien, SEO-URL, Keywords und Meta-Beschreibung bestehender Artikel ändert. Eine geänderte SEO-URL leitet der Shop von der alten Adresse weiter, wie nach einer Änderung im OXID-Admin,
+- die Bilder bestehender Artikel und Varianten ersetzt. Die Dateien der bisherigen Bilder bleiben im Shop liegen.
 
-Neue Artikel legen Sie weiter im OXID-Admin an. Das Modul ruft selbst keine fremden Adressen auf und sendet keine Nutzungsdaten. Es antwortet nur auf Anfragen, die den Schlüssel aus den Moduleinstellungen mitschicken.
+Neue Artikel legen Sie weiter im OXID-Admin an. Das Modul antwortet nur auf Anfragen, die den Schlüssel aus den Moduleinstellungen mitschicken. Selbst ruft es nur eine einzige fremde Adresse auf, und nur auf eine solche Anfrage hin: Wenn Sie in Billstack Bilder zu einem Artikel übertragen, lädt es diese Bilder von `https://media.billstack.app` in Ihren Shop. Nutzungsdaten sendet es nicht.
 
 ## Voraussetzungen
 
@@ -17,6 +18,7 @@ Neue Artikel legen Sie weiter im OXID-Admin an. Das Modul ruft selbst keine frem
 - PHP 7.1 oder neuer
 - Installation per Composer im Shop
 - Der Shop ist öffentlich über `https://` erreichbar
+- Nur zum Übertragen von Bildern: Der Shop darf in den Ordner `out/pictures` schreiben, Ihr Server darf Adressen mit `https://` aufrufen, und die PHP-Erweiterung `curl` ist aktiv
 
 Nicht unterstützt: OXID eShop 6.0 und 7, Subshops der Enterprise Edition, eine zweite Shopsprache (das Modul arbeitet immer in der Standardsprache des Shops).
 
@@ -111,8 +113,11 @@ https://<shop>/index.php?cl=billstack_api&fnc=<action>&skipSession=1
 | 404 | `unknown_action` | `fnc` is not one of the actions below |
 | 404 | `order_not_found`, `product_not_found` | id does not exist in this shop |
 | 405 | `method_not_allowed` | wrong HTTP method; body has `allowed`, header `Allow` |
-| 422 | see each action | validation failure; some errors carry extra keys (`max`, `max_length`, `fields`, `trans_status`, `categories`) |
+| 409 | `pictures_changed`, `product_derived` | since 1.3.0: only `product_pictures_update`, nothing was changed |
+| 422 | see each action | validation failure; some errors carry extra keys (`max`, `max_length`, `max_bytes`, `fields`, `files`, `trans_status`, `categories`) |
 | 500 | `internal_error` | unexpected failure; details go to the shop log only |
+| 500 | `pictures_not_writable`, `curl_missing` | since 1.3.0: the shop's server is not set up for pictures; the merchant has to fix that |
+| 502 | `picture_not_loaded` | since 1.3.0: only `picture_upload` |
 
 Common 422 codes: `invalid_json`, `body_too_large`, `unknown_field` (with `fields`), `invalid_limit` (with `max`), `invalid_cursor`, `invalid_since`, `invalid_id`.
 
@@ -344,8 +349,77 @@ Since 1.2.0. No parameters, no paging. Answer: `{"categories": [{"id": string, "
 
 A module before 1.2.0 answers 404 `unknown_action`.
 
+### `product_pictures` (GET)
+
+Since 1.3.0. Parameter: `id` (OXID of an article or variant). Answer: `{"id": string, "pictures": [{"file": string, "url": string|null}, ...], "max": int}`.
+
+- `pictures` are the filled columns `OXPIC1` to `OXPIC12` in this order, without gaps; `nopic.jpg` counts as empty. `file` is the stored value, `url` the address `products` lists under `images`, `null` when the shop has no such file.
+- Only the own pictures: a variant that shows the pictures of its parent answers an empty list. `images` in `products` and `product` contains the inherited ones.
+- `max` is the number of pictures the shop shows (`iPicCount`; OXID's default is 7 in 6.1 and 12 in 6.5), at most 12. `pictures` can be longer when the setting was lowered later.
+
+Errors: 422 `invalid_id`, 404 `product_not_found`.
+
+### `picture_upload` (POST)
+
+Since 1.3.0. Loads one picture into the shop. No article changes; `product_pictures_update` assigns the file.
+
+| key | type | meaning |
+|---|---|---|
+| `url` | string | has to start with `https://media.billstack.app/`; no other host, port or credentials. A redirect is not followed |
+| `name` | string | file name in the shop: letters, digits and hyphens, not starting with a hyphen, then `.jpg`; at most 128 characters |
+
+Only JPEG, at most 20 MB (the transfer stops there), at most 5 seconds to connect and 20 seconds in total. The file is stored as `out/pictures/master/product/1/<name>`. When a valid JPEG with this name is there already, nothing is loaded: a name has to stand for one picture for good.
+
+Answer: `{"file": string, "width": int, "height": int, "bytes": int, "loaded": bool}`; `loaded` is `false` when the file was there already.
+
+| HTTP | `error` | When |
+|---|---|---|
+| 422 | `picture_url_not_allowed` | `url` missing or any other address |
+| 422 | `invalid_name` | `name` missing or not allowed |
+| 422 | `picture_too_large` | more than 20 MB, with `max_bytes` |
+| 422 | `picture_not_supported` | the file is no JPEG |
+| 502 | `picture_not_loaded` | with `status`, the HTTP status of the answer (`null` without one; a redirect counts as not loaded), and `curl_errno`, cURL's error number (`0` when only the status was wrong) |
+| 500 | `pictures_not_writable` | the shop cannot write to `out/pictures` |
+| 500 | `curl_missing` | PHP has no cURL |
+
+### `product_pictures_update` (POST)
+
+Since 1.3.0. Replaces the pictures of one existing article or variant.
+
+| key | type | meaning |
+|---|---|---|
+| `id` | string | OXID of the article or variant |
+| `expected` | string[] | every `file` the caller knows from `product_pictures`; `[]` when there was none |
+| `files` | string[] | the complete new list in the order of the shop, 1 to `max` entries: names from `picture_upload` or values the article has today |
+
+- `expected` protects pictures the caller has not seen: when the article has one that is not in the list, nothing is changed (`pictures_changed`). A listed one that is gone by now does not matter.
+- Every file is copied into the folder of its position first. Then the article is saved once: `OXPIC1` and following hold the new list, the remaining picture columns are empty, and so are `OXTHUMB` and `OXICON`, for which the shop then uses the first picture. Nothing else of the article changes, except the change time and the variant totals OXID recalculates with every save.
+- No picture file is ever deleted: another article may use it.
+- When the article has exactly these pictures already, nothing is saved, whatever `expected` says, and `changed` is `false`; `OXTHUMB` and `OXICON` stay as they are then. A repeat after a lost answer is therefore safe.
+- Variants keep their own pictures when the parent changes; a variant without own ones shows the new ones of the parent. OXID also fills the empty positions of a variant from its parent when both have the same first picture.
+- A shop that delivers its pictures from another host (`sAltImageUrl`) has to bring the new files there itself.
+
+Answer: `{"product": <answer of product_pictures>, "changed": bool}` with the pictures as stored afterwards.
+
+| HTTP | `error` | When |
+|---|---|---|
+| 404 | `product_not_found` | id does not exist in this shop |
+| 409 | `pictures_changed` | with `product`, the answer of `product_pictures` as of now |
+| 409 | `product_derived` | the article belongs to another shop of the Enterprise Edition |
+| 422 | `invalid_id`, `invalid_expected`, `invalid_files` | missing or malformed value |
+| 422 | `no_pictures` | `files` missing or empty: the last picture cannot be removed |
+| 422 | `duplicate_pictures` | with `files`, the names that are in the list twice |
+| 422 | `too_many_pictures` | with `max` |
+| 422 | `picture_missing` | with `files`, the names the shop has no file for |
+| 422 | `picture_name_taken` | with `files`: a stored picture was moved to a position where another picture has the same name (OXID keeps names unique per position only); upload it under a new name |
+| 500 | `pictures_not_writable` | the shop cannot write to `out/pictures` |
+
+After each of these errors the article has the pictures it had before. A module before 1.3.0 answers 404 `unknown_action` to the three picture actions; callers use them only when `ping` reports `module_version` 1.3.0 or newer.
+
 ## Development
 
 `.github/workflows/contract.yml` installs OXID 6.1.3 (PHP 7.3) and 6.5 (PHP 8.1) with demo data, seeds orders through OXID's checkout (`tests/ci/seed.php`) and runs `tests/ci/contract-test.php` against the module. The response bodies are uploaded as the artifact `fixtures-<version>`, the measured answers as `findings-<version>`.
+
+The pictures of the test come from `tests/ci/media-server.py`, a local proxy that answers for `https://media.billstack.app` with a certificate of its own. Only the PHP process of the test shop uses it (`https_proxy`) and trusts that certificate (`openssl.cafile`); the module has no switch for it.
 
 OXID 6.1 needs Composer 1, for which packagist.org no longer serves metadata. The 6.1.3 shop is therefore installed from the lock file in `tests/ci/shop-6.1.3/`, generated with Composer 2 (`composer update --no-install --no-plugins --no-scripts --ignore-platform-reqs`, advisory blocking off). Regenerate it the same way when that `composer.json` changes.

@@ -12,8 +12,11 @@ use Billstack\OxidModule\Core\Settings;
 use Billstack\OxidModule\Service\CategoriesAction;
 use Billstack\OxidModule\Service\OrderAction;
 use Billstack\OxidModule\Service\OrdersAction;
+use Billstack\OxidModule\Service\PictureUploadAction;
 use Billstack\OxidModule\Service\PingAction;
 use Billstack\OxidModule\Service\ProductAction;
+use Billstack\OxidModule\Service\ProductPicturesAction;
+use Billstack\OxidModule\Service\ProductPicturesUpdateAction;
 use Billstack\OxidModule\Service\ProductsAction;
 use Billstack\OxidModule\Service\ProductUpdateAction;
 use Billstack\OxidModule\Service\ShipAction;
@@ -42,6 +45,9 @@ class ApiController extends \OxidEsales\Eshop\Application\Controller\FrontendCon
         'product' => ['GET', ProductAction::class],
         'product_update' => ['POST', ProductUpdateAction::class],
         'categories' => ['GET', CategoriesAction::class],
+        'product_pictures' => ['GET', ProductPicturesAction::class],
+        'picture_upload' => ['POST', PictureUploadAction::class],
+        'product_pictures_update' => ['POST', ProductPicturesUpdateAction::class],
     ];
 
     public function init()

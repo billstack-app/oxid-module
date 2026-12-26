@@ -69,6 +69,8 @@ jobs:
       DB_USER: root
       DB_PASS: root
       SHOP_URL: http://127.0.0.1:8080
+      MEDIA_PROXY: http://127.0.0.1:8444
+      MEDIA_CERTS: ${{ github.workspace }}/media-certs
       OXID_VERSION: ${{ matrix.oxid }}
     steps:
       - name: Check out the module
@@ -150,10 +152,32 @@ jobs:
           done
           echo "order mails written by the checkout: $(ls -1 "$BUILD_DIR/mail/cli" | wc -l)"
 
-      - name: Start PHP's built-in web server on source/ (router.php replaces the SEO rewrite rule)
+      - name: Start the test proxy that answers for https://media.billstack.app (media-server.py)
+        run: |
+          host=media.billstack.app
+          mkdir -p "$BUILD_DIR/media" "$MEDIA_CERTS"
+          echo "billstack ci media host" > "$BUILD_DIR/media/ready.txt"
+          cd "$MEDIA_CERTS"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=Billstack test CA" -keyout ca.key -out ca.crt
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=$host" -keyout server.key -out server.csr
+          echo "subjectAltName=DNS:$host" > server.ext
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -extfile server.ext -out server.crt
+          nohup python3 "$MODULE_DIR/tests/ci/media-server.py" 8444 server.crt server.key \
+            "$BUILD_DIR/media" "$BUILD_DIR/media-requests.log" > "$BUILD_DIR/media-server.log" 2>&1 &
+          export https_proxy="$MEDIA_PROXY"
+          for attempt in $(seq 1 20); do
+            if curl --silent --fail --cacert ca.crt --output /dev/null "https://$host/ready.txt"; then break; fi
+            sleep 1
+          done
+          # Without the test CA the module has to refuse the certificate, with it the picture loads.
+          php "$MODULE_DIR/tests/ci/media-check.php" untrusted
+          php -d openssl.cafile="$MEDIA_CERTS/ca.crt" "$MODULE_DIR/tests/ci/media-check.php" loaded
+
+      - name: Start PHP's built-in web server on source/ (router.php replaces the shop's rewrite rules)
         run: |
           mkdir -p "$BUILD_DIR/mail/web"
-          nohup php -S 127.0.0.1:8080 -t "$SHOP_DIR/source" \
+          https_proxy="$MEDIA_PROXY" nohup php -S 127.0.0.1:8080 -t "$SHOP_DIR/source" \
+            -d openssl.cafile="$MEDIA_CERTS/ca.crt" \
             -d sendmail_path="$MODULE_DIR/tests/ci/sendmail-stub.sh $BUILD_DIR/mail/web" \
             -d display_errors=0 -d log_errors=1 -d error_log="$BUILD_DIR/php-server-errors.log" \
             "$MODULE_DIR/tests/ci/router.php" \
@@ -176,6 +200,9 @@ jobs:
           BS_MAIL_DIR: ${{ github.workspace }}/build/mail/web
           BS_OXID_VERSION: ${{ matrix.oxid }}
           BS_MODULE_DIR: ${{ github.workspace }}/module
+          BS_SHOP_DIR: ${{ github.workspace }}/shop
+          BS_MEDIA_DIR: ${{ github.workspace }}/build/media
+          BS_MEDIA_LOG: ${{ github.workspace }}/build/media-requests.log
         run: |
           BS_API_KEY="$(php -d display_errors=stderr "$MODULE_DIR/tests/ci/seed.php" "$SHOP_DIR" "$BUILD_DIR/state" api-key)"
           export BS_API_KEY
@@ -209,5 +236,7 @@ jobs:
             build/mail
             build/php-server.log
             build/php-server-errors.log
+            build/media-requests.log
+            build/media-server.log
             shop/source/log
           if-no-files-found: warn

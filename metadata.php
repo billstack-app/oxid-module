@@ -15,10 +15,10 @@ $aModule = [
         'en' => 'Billstack Connector',
     ],
     'description' => [
-        'de' => 'Stellt Billstack eine mit Schlüssel geschützte JSON-Schnittstelle bereit: Bestellungen lesen, Versand mit Sendungsnummer melden, Bestände setzen, Artikel und Kategorien lesen und Titel, Texte, Preis, Lieferstatus, Kategorien und SEO-Angaben bestehender Artikel ändern.',
-        'en' => 'Provides Billstack with a key-protected JSON endpoint: read orders, report shipments with tracking codes, set stock, read articles and categories and change title, texts, price, delivery status, categories and SEO data of existing articles.',
+        'de' => 'Stellt Billstack eine mit Schlüssel geschützte JSON-Schnittstelle bereit: Bestellungen lesen, Versand mit Sendungsnummer melden, Bestände setzen, Artikel und Kategorien lesen und Titel, Texte, Preis, Lieferstatus, Kategorien, SEO-Angaben und Bilder bestehender Artikel ändern.',
+        'en' => 'Provides Billstack with a key-protected JSON endpoint: read orders, report shipments with tracking codes, set stock, read articles and categories and change title, texts, price, delivery status, categories, SEO data and pictures of existing articles.',
     ],
-    'version' => '1.2.1',
+    'version' => '1.3.0',
     'author' => 'Billstack',
     'url' => '',
     'email' => '',

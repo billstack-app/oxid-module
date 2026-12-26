@@ -75,8 +75,9 @@ class PictureDownload
                 return $diskFailed ? 0 : $length;
             },
         ]);
-        $completed = curl_exec($curl) !== false;
+        curl_exec($curl);
         $status = (int) curl_getinfo($curl, CURLINFO_HTTP_CODE);
+        // Not the result of curl_exec(): PHP reports a transfer that broke off (error 18) as a success.
         $error = curl_errno($curl);
         fclose($file);
 
@@ -86,7 +87,7 @@ class PictureDownload
         if ($status === 200 && $tooLarge) {
             throw ApiException::unprocessable('picture_too_large', ['max_bytes' => self::MAX_BYTES]);
         }
-        if ($status !== 200 || !$completed) {
+        if ($status !== 200 || $error !== 0) {
             throw new ApiException(502, 'picture_not_loaded', ['status' => $status === 0 ? null : $status, 'curl_errno' => $error]);
         }
     }
